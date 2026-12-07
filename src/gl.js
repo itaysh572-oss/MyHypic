@@ -1,14 +1,24 @@
 const VS = `attribute vec2 p;varying vec2 vUv;void main(){vUv=p*.5+.5;gl_Position=vec4(p,0.,1.);}`
+// Push brush core: the inner 40% of the brush moves rigidly with the finger, the outer 60% blends.
+// (>= 0.3 keeps shapes intact; <= 0.5 guarantees the warp never folds over with 0.3r segments.)
+const PUSH_HARDNESS = 0.4
+// Liquify displacement field: 16-bit fixed point per axis packed in RGBA8 (works on every WebGL1 phone)
+const DISP = `vec2 dec(vec4 t){return vec2(t.r*65280.+t.g*255.-32768.,t.b*65280.+t.a*255.-32768.)/65535.;}
+vec2 dispAt(sampler2D T,vec2 uv,vec2 sz){vec2 p=uv*sz-.5;vec2 i=floor(p),f=p-i;
+  vec2 a=dec(texture2D(T,(i+.5)/sz)),b=dec(texture2D(T,(i+vec2(1.5,.5))/sz)),c=dec(texture2D(T,(i+vec2(.5,1.5))/sz)),d=dec(texture2D(T,(i+1.5)/sz));
+  return mix(mix(a,b,f.x),mix(c,d,f.x),f.y);}`
 const FS = `precision highp float;
 varying vec2 vUv;
 uniform sampler2D uTex,uMask,uHair;
 uniform vec3 uHairCol;uniform float uHairAmt,uT,uMotAmt;uniform int uMot;
+uniform sampler2D uDisp;uniform vec2 uDispSz;uniform float uLiq;
 uniform vec2 uCrop,uSrc;
 uniform float uRot,uAspect,uCompare;
 uniform int uN;
 uniform vec4 uOpA[24];
 uniform vec2 uOpD[24];
 uniform float uSharp,uVig,uFade,uSat,uExp,uCon,uHi,uSh,uWarm,uTint,uVib,uGrain,uSmooth,uTeeth,uEyes;
+${DISP}
 void main(){
   vec2 q=(vUv-.5)*uCrop;
   float c=cos(uRot),sn=sin(uRot);
@@ -21,6 +31,7 @@ void main(){
   else if(uMot==3)s=c0+(s-c0)/(1.+uMotAmt*.2)+vec2((uT-.5)*.15*uMotAmt,0.);
   else if(uMot==4)s=c0+(s-c0)/(1.+.05*uMotAmt)+vec2(sin(uT*180.),cos(uT*140.))*.006*uMotAmt;
   else if(uMot==5)s=c0+(s-c0)/(1.+uMotAmt*.06*(1.+sin(uT*25.13)));
+  if(uLiq>.5)s-=dispAt(uDisp,s,uDispSz); // liquify sits on top of reshape, so both stay aligned
   // mesh warp: each op = radial falloff, translate (uOpD) + scale (uOpA.w)
   for(int i=0;i<24;i++){
     if(i>=uN)break;
@@ -77,6 +88,31 @@ export function createRenderer(canvas) {
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1,1,-1,-1,1,1,1]), gl.STATIC_DRAW)
   const loc = gl.getAttribLocation(pr, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0)
   const locs = {}; const U = n => (locs[n] ??= gl.getUniformLocation(pr, n))
+  const DAB = `precision highp float;varying vec2 vUv;uniform sampler2D uPrev;uniform vec2 uSz,uC,uD;uniform float uAsp,uR,uK,uHard;uniform int uMode;
+${DISP}
+vec2 enc(float v){float q=clamp(floor(v*65535.+32768.5),0.,65535.);float hi=floor(q/256.);return vec2(hi,q-hi*256.)/255.;}
+void main(){
+  vec2 uv=vUv,q=(uv-uC)*vec2(uAsp,1.);float t=clamp((1.-length(q)/uR)/(1.-uHard),0.,1.),f=t*t*(3.-2.*t);vec2 nd;
+  if(uMode==4)nd=dispAt(uPrev,uv,uSz)*(1.-f*uK); // restore
+  else{
+    vec2 dl;
+    if(uMode==0)dl=uD*f;                          // push: uD = strength * (finger - segment start), falloff around the finger
+    else if(uMode==1)dl=(uv-uC)*f*uK;             // bloat
+    else if(uMode==2)dl=-(uv-uC)*f*uK;            // pucker
+    else{float a=f*uK,c=cos(a),s=sin(a);dl=(vec2(c*q.x-s*q.y,s*q.x+c*q.y)-q)/vec2(uAsp,1.);} // twirl
+    nd=dispAt(uPrev,uv-dl,uSz)+dl;                // compose: already-moved pixels travel with the brush
+  }
+  nd=clamp(nd,-.49,.49);gl_FragColor=vec4(enc(nd.x),enc(nd.y));
+}`
+  const dabPr = gl.createProgram()
+  gl.attachShader(dabPr, mk(gl.VERTEX_SHADER, VS)); gl.attachShader(dabPr, mk(gl.FRAGMENT_SHADER, DAB)); gl.linkProgram(dabPr)
+  if (!gl.getProgramParameter(dabPr, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(dabPr))
+  const dlocs = {}; const D = n => (dlocs[n] ??= gl.getUniformLocation(dabPr, n))
+  // field[0] is the live field shown on screen; field[1] is scratch. Each dab renders only the brush box into scratch, then copies it back.
+  const dt = [gl.createTexture(), gl.createTexture(), gl.createTexture()], fbo = [gl.createFramebuffer(), gl.createFramebuffer(), gl.createFramebuffer()]
+  let dsz = [2, 2], liqUsed = false, box = null, seg = null
+  const attr = prog => { const l = gl.getAttribLocation(prog, 'p'); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, 2, gl.FLOAT, false, 0, 0) }
+  const clearDisp = () => { for (let i = 0; i < 2; i++) { gl.bindFramebuffer(gl.FRAMEBUFFER, fbo[i]); gl.clearColor(128 / 255, 0, 128 / 255, 0); gl.clear(gl.COLOR_BUFFER_BIT) } gl.bindFramebuffer(gl.FRAMEBUFFER, null) }
   const texs = [gl.createTexture(), gl.createTexture(), gl.createTexture()]
   const upload = (unit, src) => {
     gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, texs[unit])
@@ -90,12 +126,86 @@ export function createRenderer(canvas) {
   gl.uniform1i(U('uTex'), 0); gl.uniform1i(U('uMask'), 1); gl.uniform1i(U('uHair'), 2)
   let src = { w: 1, h: 1 }, last = null
 
-  return {
+  const api = {
     setImage(c) { upload(0, c); src = { w: c.videoWidth || c.width, h: c.videoHeight || c.height } },
     update(c) { upload(0, c) },
+    patchImage(img, x, y) { // partial texture update for the heal brush (no full re-upload)
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texs[0]); gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true)
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, x, src.h - y - img.height, gl.RGBA, gl.UNSIGNED_BYTE, img)
+    },
+    liqInit() { // the field is <=1024px whatever the photo size, so memory and speed stay flat
+      const k = Math.min(1, 1024 / Math.max(src.w, src.h)); dsz = [Math.max(2, Math.round(src.w * k)), Math.max(2, Math.round(src.h * k))]
+      gl.activeTexture(gl.TEXTURE3)
+      for (let i = 0; i < 3; i++) {
+        gl.bindTexture(gl.TEXTURE_2D, dt[i]); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, dsz[0], dsz[1], 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
+        for (const [pn, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, pn, v)
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo[i]); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, dt[i], 0)
+      }
+      clearDisp(); liqUsed = false
+    },
+    liqReset() { clearDisp(); liqUsed = false },
+    // one GPU pass over a field-texel box: scratch = f(prev), then copy the box back into the live field
+    _pass(mode, prevTex, cx, cy, r, k, dx, dy, bx) {
+      const { w, h } = src
+      const x0 = Math.max(0, Math.floor(bx[0])), y0 = Math.max(0, Math.floor(bx[1])), x1 = Math.min(dsz[0], Math.ceil(bx[2])), y1 = Math.min(dsz[1], Math.ceil(bx[3]))
+      if (x1 - x0 < 1 || y1 - y0 < 1) return
+      box = box ? [Math.min(box[0], x0), Math.min(box[1], y0), Math.max(box[2], x1), Math.max(box[3], y1)] : [x0, y0, x1, y1]
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo[1]); gl.viewport(0, 0, dsz[0], dsz[1]); gl.useProgram(dabPr); attr(dabPr)
+      gl.enable(gl.SCISSOR_TEST); gl.scissor(x0, y0, x1 - x0, y1 - y0)
+      gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, dt[prevTex])
+      gl.uniform1i(D('uPrev'), 3); gl.uniform2f(D('uSz'), dsz[0], dsz[1]); gl.uniform2f(D('uC'), cx / w, 1 - cy / h); gl.uniform2f(D('uD'), dx / w, -dy / h)
+      gl.uniform1f(D('uAsp'), w / h); gl.uniform1f(D('uR'), r / h); gl.uniform1f(D('uK'), k); gl.uniform1f(D('uHard'), mode === 0 ? PUSH_HARDNESS : 0); gl.uniform1i(D('uMode'), mode)
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+      gl.bindTexture(gl.TEXTURE_2D, dt[0]); gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, x0, y0, x0, y0, x1 - x0, y1 - y0) // scratch box -> live field
+      gl.disable(gl.SCISSOR_TEST); gl.bindFramebuffer(gl.FRAMEBUFFER, null); liqUsed = true
+    },
+    _circle(cx, cy, rr) { const { w, h } = src, fx = cx / w * dsz[0], fy = (1 - cy / h) * dsz[1], fr = rr / h * dsz[1] + 3; return [fx - fr, fy - fr, fx + fr, fy + fr] },
+    // mode 1 bloat, 2 pucker, 3 twirl, 4 restore. cx, cy, r are photo pixels (y down)
+    liqDab(mode, cx, cy, r, k) { this._pass(mode, 0, cx, cy, r, k, 0, 0, this._circle(cx, cy, r)) },
+    // Sticky push: the pixel under the finger at touch-down stays exactly under the finger.
+    // A stroke is cut into short segments (max 0.3 x radius) so the warp can never fold over itself.
+    pushBegin(x, y) { seg = { sx: x, sy: y, px: x, py: y } ; this._segStart() },
+    _segStart() { // copy the live field around the segment start into the segment texture
+      const { sx, sy, r } = seg; if (!r) return
+      const b = this._circle(sx, sy, r * 1.7), x0 = Math.max(0, Math.floor(b[0])), y0 = Math.max(0, Math.floor(b[1])), x1 = Math.min(dsz[0], Math.ceil(b[2])), y1 = Math.min(dsz[1], Math.ceil(b[3]))
+      if (x1 - x0 < 1 || y1 - y0 < 1) return
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo[0]); gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, dt[2])
+      gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, x0, y0, x0, y0, x1 - x0, y1 - y0); gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    },
+    pushTo(x, y, r, k) {
+      if (!seg) return
+      if (seg.r !== r) { seg.r = r; this._segStart() }
+      const lim = .3 * r
+      for (let guard = 0; guard < 400; guard++) {
+        let tx = x, ty = y, ddx = x - seg.sx, ddy = y - seg.sy, d = Math.hypot(ddx, ddy), roll = d > lim
+        if (roll) { tx = seg.sx + ddx / d * lim; ty = seg.sy + ddy / d * lim }
+        const a = this._circle(seg.px, seg.py, r), b = this._circle(tx, ty, r) // restore where the brush was, draw where it is
+        this._pass(0, 2, tx, ty, r, 1, k * (tx - seg.sx), k * (ty - seg.sy), [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])])
+        seg.px = tx; seg.py = ty
+        if (!roll) return
+        seg.sx = tx; seg.sy = ty; this._segStart() // commit this segment and continue from here
+      }
+    },
+    pushEnd() { seg = null },
+    liqSize: () => dsz,
+    liqBox() { const b = box; box = null; return b }, // field region touched since the last call
+    // snapshots are { r: [x0, y0, x1, y1], b: Uint8Array } in field texels, rows bottom-up
+    liqSnapshot(r = [0, 0, dsz[0], dsz[1]]) {
+      const w = r[2] - r[0], h = r[3] - r[1], b = new Uint8Array(w * h * 4)
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo[0]); gl.readPixels(r[0], r[1], w, h, gl.RGBA, gl.UNSIGNED_BYTE, b); gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+      return { r, b }
+    },
+    liqRestore({ r, b }) {
+      gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, dt[0]); gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, r[0], r[1], r[2] - r[0], r[3] - r[1], gl.RGBA, gl.UNSIGNED_BYTE, b); gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true); liqUsed = true
+    },
+    lost: () => gl.isContextLost(),
     setHair(c) { upload(2, c || blank) },
     setMask(c) { upload(1, c || blank) },
     draw(o) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.useProgram(pr); attr(pr)
+      gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, dt[0])
+      gl.uniform1i(U('uDisp'), 3); gl.uniform2f(U('uDispSz'), dsz[0], dsz[1]); gl.uniform1f(U('uLiq'), liqUsed ? 1 : 0)
       const { w: sw, h: sh } = src
       const A = o.aspect || sw / sh
       let cw, ch
@@ -126,4 +236,24 @@ export function createRenderer(canvas) {
       return [sw / 2 + x, sh - (sh / 2 + y)]
     },
   }
+  api.liqInit() // give the field storage up front so nothing ever samples an empty texture
+  return api
+}
+
+
+// ---- CPU helpers for liquify snapshots (the app keeps a CPU mirror of the field) ----
+export const zeroField = (w, h) => { const b = new Uint8Array(w * h * 4); for (let i = 0; i < b.length; i += 4) { b[i] = 128; b[i + 2] = 128 } return { r: [0, 0, w, h], b } }
+export function cropSnap(full, r) {
+  const W = full.r[2], w = r[2] - r[0], h = r[3] - r[1], b = new Uint8Array(w * h * 4)
+  for (let y = 0; y < h; y++) b.set(full.b.subarray(((r[1] + y) * W + r[0]) * 4, ((r[1] + y) * W + r[2]) * 4), y * w * 4)
+  return { r, b }
+}
+export function pasteSnap(full, s) {
+  const W = full.r[2], w = s.r[2] - s.r[0]
+  for (let y = 0; y < s.r[3] - s.r[1]; y++) full.b.set(s.b.subarray(y * w * 4, (y + 1) * w * 4), ((s.r[1] + y) * W + s.r[0]) * 4)
+}
+// displacement (in source pixels) stored in the mirror at a source pixel; used to aim the heal brush after liquify
+export function dispPx(full, x, y, sw, sh) {
+  const W = full.r[2], H = full.r[3], fx = Math.min(W - 1, Math.max(0, Math.floor(x / sw * W))), fy = Math.min(H - 1, Math.max(0, Math.floor((1 - y / sh) * H))), i = (fy * W + fx) * 4, b = full.b
+  return [((b[i] * 256 + b[i + 1]) - 32768) / 65535 * sw, -((b[i + 2] * 256 + b[i + 3]) - 32768) / 65535 * sh]
 }
