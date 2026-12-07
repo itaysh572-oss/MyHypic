@@ -9,58 +9,93 @@ vec2 dispAt(sampler2D T,vec2 uv,vec2 sz){vec2 p=uv*sz-.5;vec2 i=floor(p),f=p-i;
   return mix(mix(a,b,f.x),mix(c,d,f.x),f.y);}`
 const FS = `precision highp float;
 varying vec2 vUv;
-uniform sampler2D uTex,uMask,uHair,uOrig;uniform float uHasOrig;
-uniform vec3 uHairCol;uniform float uHairAmt,uT,uMotAmt,uProtect;uniform int uMot;
-uniform sampler2D uDisp;uniform vec2 uDispSz;uniform float uLiq;
-uniform vec2 uCrop,uSrc;
+// textures: 0 photo, 1 face mask (r skin, g teeth, b eyes), 2 person seg (r hair, g person, b body skin), 3 liquify field,
+// 4 original (compare), 5 protect brush mask, 6 smoothed skin layer, 7 hair-removed layer
+uniform sampler2D uTex,uMask,uSeg,uDisp,uOrig,uFrz,uLow,uClean;
+uniform float uHasOrig,uHasSeg,uHasLow,uHasClean,uLiq,uFrzOn,uShowFrz,uProtect;
+uniform vec3 uHairCol;uniform float uHairAmt,uT,uMotAmt;uniform int uMot;
+uniform vec2 uDispSz,uCrop,uSrc;
 uniform float uRot,uAspect,uCompare;
-uniform int uN;
-uniform vec4 uOpA[24];
-uniform vec2 uOpD[24];
-uniform float uSharp,uVig,uFade,uSat,uExp,uCon,uHi,uSh,uWarm,uTint,uVib,uGrain,uSmooth,uTeeth,uEyes;
+uniform int uN;uniform vec4 uOpA[24];uniform vec2 uOpD[24];
+uniform int uBN;uniform vec4 uBA[16];uniform vec4 uBB[16];
+uniform float uSharp,uVig,uFade,uSat,uExp,uCon,uHi,uSh,uWarm,uTint,uVib,uGrain,uSmooth,uTeeth,uEyes,uHairRm,uBgBlur,uBgBW,uBgDim;
 ${DISP}
+float sstep(float a,float b,float x){return smoothstep(a,b,x);}
+// one body warp, in "a-space" (x scaled by aspect, y up). Returns the new sample point.
+vec2 bodyOp(vec2 P,vec4 A,vec4 B){
+  int ty=int(B.z+.5);float R=B.x,k=B.y;
+  vec2 a=A.xy,b=A.zw;
+  if(ty==0||ty==1){ // 0 = thicken a limb segment a->b, 1 = lengthen a limb along a->b
+    vec2 ab=b-a;float L2=max(dot(ab,ab),1e-6),tr=dot(P-a,ab)/L2,t=clamp(tr,0.,1.);
+    vec2 q=a+ab*t,v=P-q;float d=length(v);
+    if(ty==0){
+      float cap=sstep(-.12,0.,tr)*sstep(1.12,1.,tr),taper=.6+.4*sin(3.14159*t);
+      float w=1.-sstep(R,R*2.3,d);
+      return q+v/(1.+k*w*cap*taper);
+    }
+    vec2 dir=ab/sqrt(L2);vec2 n=vec2(-dir.y,dir.x);float dp=abs(dot(P-a,n));
+    float ramp=clamp(tr,0.,1.)*(1.-sstep(1.35,1.9,tr))*sstep(-.1,.05,tr);
+    float w=1.-sstep(R,R*2.,dp);
+    return P-dir*k*sqrt(L2)*ramp*w;
+  }
+  if(ty==2){vec2 v=P-a;float d=length(v);float w=1.-sstep(R*.35,R,d);return a+v/(1.+k*w);}            // grow / shrink around a point
+  if(ty==3){float dy=abs(P.y-a.y),dx=P.x-a.x;float w=(1.-sstep(0.,R,dy))*(1.-sstep(b.x,b.x*2.3,abs(dx)));return vec2(a.x+dx*(1.+k*w),P.y);} // pinch a horizontal band (waist, hips)
+  if(ty==4){float d=a.y-P.y;if(d<=0.)return P;float w=1.-sstep(b.x,b.x*2.5,abs(P.x-a.x));float s=sstep(0.,R,d);return vec2(P.x,mix(P.y,a.y-d/(1.+k*s),w));} // stretch below a line (legs)
+  if(ty==5){vec2 v=P-a;float d=length(v);float w=1.-sstep(0.,R,d);w=w*w*(3.-2.*w);return P-b*k*R*w;}   // shift a region (shoulders)
+  return P;
+}
 void main(){
   vec2 q=(vUv-.5)*uCrop;
   float c=cos(uRot),sn=sin(uRot);
   q=vec2(c*q.x-sn*q.y,sn*q.x+c*q.y);
   vec2 s=.5+q/uSrc;
-  if(uCompare>.5){gl_FragColor=vec4(uHasOrig>.5?texture2D(uOrig,s).rgb:texture2D(uTex,s).rgb,1.);return;} // compare = the untouched original
+  if(uCompare>.5){gl_FragColor=vec4(uHasOrig>.5?texture2D(uOrig,s).rgb:texture2D(uTex,s).rgb,1.);return;}
   vec2 c0=vec2(.5);
   if(uMot==1)s=c0+(s-c0)/(1.+uMotAmt*.3*uT);
   else if(uMot==2)s=c0+(s-c0)/(1.+uMotAmt*.3*(1.-uT));
   else if(uMot==3)s=c0+(s-c0)/(1.+uMotAmt*.2)+vec2((uT-.5)*.15*uMotAmt,0.);
   else if(uMot==4)s=c0+(s-c0)/(1.+.05*uMotAmt)+vec2(sin(uT*180.),cos(uT*140.))*.006*uMotAmt;
   else if(uMot==5)s=c0+(s-c0)/(1.+uMotAmt*.06*(1.+sin(uT*25.13)));
-  vec2 s0=s; // protect background: warps only move the person (mask G channel), the background stays straight
-  if(uLiq>.5)s-=dispAt(uDisp,s,uDispSz); // liquify sits on top of reshape, so both stay aligned
-  // mesh warp: each op = radial falloff, translate (uOpD) + scale (uOpA.w)
-  for(int i=0;i<24;i++){
-    if(i>=uN)break;
-    vec2 d=s-uOpA[i].xy;d.x*=uAspect;
-    float f=1.-smoothstep(0.,uOpA[i].z,length(d));
-    s-=uOpD[i]*f+(s-uOpA[i].xy)*uOpA[i].w*f;
-  }
-  if(uProtect>.5)s=mix(s0,s,texture2D(uHair,s0).g);
+  vec2 s0=s;
+  if(uLiq>.5)s-=dispAt(uDisp,s,uDispSz);
+  for(int i=0;i<24;i++){ if(i>=uN)break;
+    vec2 d=s-uOpA[i].xy;d.x*=uAspect;float f=1.-smoothstep(0.,uOpA[i].z,length(d));
+    s-=uOpD[i]*f+(s-uOpA[i].xy)*uOpA[i].w*f; }
+  if(uBN>0){vec2 P=vec2(s.x*uAspect,s.y);for(int i=0;i<16;i++){if(i>=uBN)break;P=bodyOp(P,uBA[i],uBB[i]);}s=vec2(P.x/uAspect,P.y);}
+  if(uFrzOn>.5)s=mix(s,s0,texture2D(uFrz,s0).r);          // painted protect areas never move
   vec3 col=texture2D(uTex,s).rgb;
-  if(uMot==6){vec2 go=vec2(sin(uT*90.)*.012*uMotAmt*step(.75,fract(uT*9.)),0.);col.r=texture2D(uTex,s+go).r;col.b=texture2D(uTex,s-go).b;}
-  vec3 m=texture2D(uMask,s).rgb; // r=skin, g=teeth, b=eyes
-  if(uSmooth>0.){
-    vec2 tx=(1./uSrc)*3.*max(1.,uSrc.x/1200.);
-    vec3 b=vec3(0.);float w=0.;
-    for(int i=-2;i<=2;i++)for(int j=-2;j<=2;j++){
-      vec3 t=texture2D(uTex,s+vec2(float(i),float(j))*tx).rgb;
-      vec3 dc=t-col;
-      float wt=exp(-dot(dc,dc)*40.)*exp(-float(i*i+j*j)*.15);
-      b+=t*wt;w+=wt;
-    }
-    col=mix(col,b/w,clamp(uSmooth*m.r*.9,0.,1.));
+  if(uProtect>.5&&uHasSeg>.5){                           // layered: the person is warped over an untouched background
+    float a=max(texture2D(uSeg,s).g,texture2D(uSeg,s0).g);
+    col=mix(texture2D(uTex,s0).rgb,col,a);
   }
-  if(uSharp>0.){vec2 t=1.5/uSrc;vec3 bl=(texture2D(uTex,s+vec2(t.x,0.)).rgb+texture2D(uTex,s-vec2(t.x,0.)).rgb+texture2D(uTex,s+vec2(0.,t.y)).rgb+texture2D(uTex,s-vec2(0.,t.y)).rgb)/4.;col+=(col-bl)*uSharp*1.5*(1.-.7*m.r*uSmooth);}
-  float hm=texture2D(uHair,s).r;
+  if(uMot==6){vec2 go=vec2(sin(uT*90.)*.012*uMotAmt*step(.75,fract(uT*9.)),0.);col.r=texture2D(uTex,s+go).r;col.b=texture2D(uTex,s-go).b;}
+  vec3 m=texture2D(uMask,s).rgb;
+  vec3 sg=uHasSeg>.5?texture2D(uSeg,s).rgb:vec3(0.);
+  float skin=clamp(max(m.r,sg.b),0.,1.);                 // faces (all of them) + arms, chest, legs
+  vec2 px=1./uSrc;
+  if(uHairRm>0.&&uHasClean>.5){col=mix(col,texture2D(uClean,s).rgb,clamp(uHairRm*1.15*skin,0.,1.));}
+  if(uSmooth>0.&&uHasLow>.5){
+    vec3 t0=texture2D(uTex,s).rgb,bl=(texture2D(uTex,s+vec2(px.x*1.5,0.)).rgb+texture2D(uTex,s-vec2(px.x*1.5,0.)).rgb+texture2D(uTex,s+vec2(0.,px.y*1.5)).rgb+texture2D(uTex,s-vec2(0.,px.y*1.5)).rgb)*.25;
+    vec3 detail=(t0-bl)*(1.-clamp(uHairRm*skin,0.,1.));  // keep pores, drop removed hair
+    vec3 sm=texture2D(uLow,s).rgb+detail*.45;
+    col=mix(col,sm,clamp(uSmooth*skin,0.,1.));
+  }
+  if(uSharp>0.){vec2 t=1.5*px;vec3 bl=(texture2D(uTex,s+vec2(t.x,0.)).rgb+texture2D(uTex,s-vec2(t.x,0.)).rgb+texture2D(uTex,s+vec2(0.,t.y)).rgb+texture2D(uTex,s-vec2(0.,t.y)).rgb)/4.;col+=(texture2D(uTex,s).rgb-bl)*uSharp*1.5*(1.-.8*skin*uSmooth);}
+  float hm=sg.r;
   if(uHairAmt>0.&&hm>.01){float lh=dot(col,vec3(.299,.587,.114));col=mix(col,clamp(uHairCol*(.25+1.5*lh)+lh*lh*.2,0.,1.),hm*uHairAmt);}
+  if(uHasSeg>.5&&(uBgBlur>0.||uBgBW>0.||uBgDim>0.)){     // background tools: everything that is not a person
+    float bg=1.-sg.g;
+    if(uBgBlur>0.&&bg>.01){
+      vec3 acc=vec3(0.);float ws=0.;float rr=uBgBlur*.018;
+      for(int i=0;i<24;i++){float fi=float(i);float ang=fi*2.39996;float rad=rr*sqrt((fi+.5)/24.);
+        vec2 o=vec2(cos(ang)*rad/uAspect,sin(ang)*rad);float w=1.-texture2D(uSeg,s+o).g;acc+=texture2D(uTex,s+o).rgb*w;ws+=w;}
+      if(ws>.01)col=mix(col,acc/ws,bg*sstep(0.,.15,uBgBlur));
+    }
+    float lb=dot(col,vec3(.299,.587,.114));col=mix(col,vec3(lb),uBgBW*bg);col*=1.-uBgDim*.65*bg;
+  }
   float l=dot(col,vec3(.299,.587,.114));
   col=mix(col,vec3(l),.6*uTeeth*m.g);
-  col*=1.+.25*uTeeth*m.g+.25*uEyes*m.b;
+  col*=1.+.25*uTeeth*m.g+.25*uEyes*sstep(.5,.9,m.b);
   col*=pow(2.,uExp);
   col=(col-.5)*(1.+uCon)+.5;
   l=dot(col,vec3(.299,.587,.114));
@@ -76,9 +111,22 @@ void main(){
   col*=1.-uVig*smoothstep(.3,.8,length(vUv-.5));
   float n=fract(sin(dot(gl_FragCoord.xy,vec2(12.9898,78.233)))*43758.5453)-.5;
   col+=n*uGrain*.25;
+  if(uShowFrz>.5){float f=texture2D(uFrz,s0).r;col=mix(col,vec3(1.,.25,.3),f*.45);}
   gl_FragColor=vec4(clamp(col,0.,1.),1.);
 }`
-const UMAP = { exposure:'uExp', contrast:'uCon', highlights:'uHi', shadows:'uSh', warmth:'uWarm', tint:'uTint', vibrance:'uVib', grain:'uGrain', sharpen:'uSharp', vignette:'uVig', fade:'uFade', saturation:'uSat', smooth:'uSmooth', teeth:'uTeeth', eyesBright:'uEyes' }
+// prepass shaders: hair removal (grey closing = brightest then darkest nearby sample) and edge-aware skin blur
+const PRE_CLOSE = `precision highp float;varying vec2 vUv;uniform sampler2D uS;uniform vec2 uPx;uniform float uR,uMax;
+float L(vec3 c){return dot(c,vec3(.299,.587,.114));}
+void main(){vec3 best=texture2D(uS,vUv).rgb;float bl=L(best);
+  for(int i=0;i<16;i++){float fi=float(i);float a=fi*.7854+(fi>7.5?.3927:0.);float r=fi>7.5?uR*.55:uR;
+    vec3 c=texture2D(uS,vUv+vec2(cos(a),sin(a))*r*uPx).rgb;float lc=L(c);
+    if(uMax>.5?lc>bl:lc<bl){best=c;bl=lc;}}
+  gl_FragColor=vec4(best,1.);}`
+const PRE_BIL = `precision highp float;varying vec2 vUv;uniform sampler2D uS;uniform vec2 uDir;
+void main(){vec3 c0=texture2D(uS,vUv).rgb;vec3 acc=vec3(0.);float ws=0.;
+  for(int i=-6;i<=6;i++){float fi=float(i);vec3 c=texture2D(uS,vUv+uDir*fi).rgb;vec3 d=c-c0;float w=exp(-fi*fi/18.)*exp(-dot(d,d)*28.);acc+=c*w;ws+=w;}
+  gl_FragColor=vec4(acc/ws,1.);}`
+const UMAP = { exposure:'uExp', contrast:'uCon', highlights:'uHi', shadows:'uSh', warmth:'uWarm', tint:'uTint', vibrance:'uVib', grain:'uGrain', sharpen:'uSharp', vignette:'uVig', fade:'uFade', saturation:'uSat', smooth:'uSmooth', teeth:'uTeeth', eyesBright:'uEyes', hairRemove:'uHairRm', bgBlur:'uBgBlur', bgBW:'uBgBW', bgDim:'uBgDim' }
 
 export function createRenderer(canvas) {
   const gl = canvas.getContext('webgl', { preserveDrawingBuffer: true, antialias: false, powerPreference: 'default' })
@@ -116,8 +164,26 @@ void main(){
   let dsz = [2, 2], liqUsed = false, box = null, seg = null
   const attr = prog => { const l = gl.getAttribLocation(prog, 'p'); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, 2, gl.FLOAT, false, 0, 0) }
   const clearDisp = () => { for (let i = 0; i < 2; i++) { gl.bindFramebuffer(gl.FRAMEBUFFER, fbo[i]); gl.clearColor(128 / 255, 0, 128 / 255, 0); gl.clear(gl.COLOR_BUFFER_BIT) } gl.bindFramebuffer(gl.FRAMEBUFFER, null) }
-  const texs = [gl.createTexture(), gl.createTexture(), gl.createTexture(), null, gl.createTexture()] // 0 photo, 1 face mask, 2 hair/person, 3 = liquify (own textures), 4 original for compare
-  let hasOrig = false
+  const texs = [gl.createTexture(), gl.createTexture(), gl.createTexture(), null, gl.createTexture(), gl.createTexture()] // 0 photo, 1 face mask, 2 person seg, 3 liquify (own), 4 original, 5 protect brush
+  let hasOrig = false, hasSeg = false, frzUsed = false, frzH = 1
+  // ---- prepass layers (computed once per photo, so sliders stay instant) ----
+  const mkProg = fs => { const pg = gl.createProgram(); gl.attachShader(pg, mk(gl.VERTEX_SHADER, VS)); gl.attachShader(pg, mk(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(pg); if (!gl.getProgramParameter(pg, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(pg)); const L = {}; return { pg, U: n => (L[n] ??= gl.getUniformLocation(pg, n)) } }
+  const closeP = mkProg(PRE_CLOSE), bilP = mkProg(PRE_BIL)
+  const layer = () => ({ t: gl.createTexture(), f: gl.createFramebuffer(), w: 0, h: 0 })
+  const L = { cA: layer(), cB: layer(), lA: layer(), lB: layer() }
+  let hasLow = false, hasClean = false
+  const sizeLayer = (o, w, h) => {
+    if (o.w === w && o.h === h) return
+    gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, o.t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
+    for (const [pn, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, pn, v)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, o.f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, o.t, 0); gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    o.w = w; o.h = h
+  }
+  const runPass = (P, srcTex, dst, set) => {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dst.f); gl.viewport(0, 0, dst.w, dst.h); gl.useProgram(P.pg); attr(P.pg)
+    gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, srcTex); gl.uniform1i(P.U('uS'), 7); set(P.U)
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+  }
   const upload = (unit, src) => {
     gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, texs[unit])
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true)
@@ -126,8 +192,9 @@ void main(){
   }
   const blank = document.createElement('canvas'); blank.width = blank.height = 1
   blank.getContext('2d').fillRect(0, 0, 1, 1)
-  upload(1, blank); upload(2, blank)
-  gl.uniform1i(U('uTex'), 0); gl.uniform1i(U('uMask'), 1); gl.uniform1i(U('uHair'), 2); gl.uniform1i(U('uOrig'), 4); upload(4, blank)
+  upload(1, blank); upload(2, blank); upload(4, blank); upload(5, blank)
+  gl.useProgram(pr)
+  ;[['uTex', 0], ['uMask', 1], ['uSeg', 2], ['uDisp', 3], ['uOrig', 4], ['uFrz', 5], ['uLow', 6], ['uClean', 7]].forEach(([n, u]) => gl.uniform1i(U(n), u))
   let src = { w: 1, h: 1 }, last = null
 
   const api = {
@@ -204,13 +271,38 @@ void main(){
       gl.texSubImage2D(gl.TEXTURE_2D, 0, r[0], r[1], r[2] - r[0], r[3] - r[1], gl.RGBA, gl.UNSIGNED_BYTE, b); gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true); liqUsed = true
     },
     lost: () => gl.isContextLost(),
-    setHair(c) { upload(2, c || blank) },
+    srcSize: () => [src.w, src.h],
+    setHair(c) { upload(2, c || blank); hasSeg = !!c },
+    // painted protect mask (a canvas, red channel). patchFreeze updates just the painted box.
+    setFreeze(c) { upload(5, c || blank); frzUsed = !!c; frzH = c ? c.height : 1 },
+    patchFreeze(img, x, y) { gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, texs[5]); gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true); gl.texSubImage2D(gl.TEXTURE_2D, 0, x, frzH - y - img.height, gl.RGBA, gl.UNSIGNED_BYTE, img); frzUsed = true },
+    // build the smoothed-skin layer (and the hair-removed layer when asked) from the current photo
+    prepass({ hair = false, hairPx = 3, smoothPx = 12 } = {}) {
+      const W = src.w, H = src.h
+      let from = texs[0]
+      hasClean = false
+      if (hair) {
+        sizeLayer(L.cA, W, H); sizeLayer(L.cB, W, H)
+        runPass(closeP, texs[0], L.cA, u => { gl.uniform2f(u('uPx'), 1 / W, 1 / H); gl.uniform1f(u('uR'), hairPx); gl.uniform1f(u('uMax'), 1) })
+        runPass(closeP, L.cA.t, L.cB, u => { gl.uniform2f(u('uPx'), 1 / W, 1 / H); gl.uniform1f(u('uR'), hairPx); gl.uniform1f(u('uMax'), 0) })
+        from = L.cB.t; hasClean = true
+      }
+      const lw = Math.max(1, Math.ceil(W / 2)), lh = Math.max(1, Math.ceil(H / 2)), step = Math.max(1, smoothPx / 6)
+      sizeLayer(L.lA, lw, lh); sizeLayer(L.lB, lw, lh)
+      runPass(bilP, from, L.lA, u => gl.uniform2f(u('uDir'), step / W, 0))
+      runPass(bilP, L.lA.t, L.lB, u => gl.uniform2f(u('uDir'), 0, step / H))
+      hasLow = true
+    },
     setOriginal(c) { if (c) upload(4, c); else upload(4, blank); hasOrig = !!c },
     setMask(c) { upload(1, c || blank) },
     draw(o) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.useProgram(pr); attr(pr)
-      gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, dt[0])
-      gl.uniform1i(U('uDisp'), 3); gl.uniform2f(U('uDispSz'), dsz[0], dsz[1]); gl.uniform1f(U('uLiq'), liqUsed ? 1 : 0)
+      ;[[0, texs[0]], [1, texs[1]], [2, texs[2]], [3, dt[0]], [4, texs[4]], [5, texs[5]], [6, L.lB.t], [7, L.cB.t]].forEach(([u, t]) => { gl.activeTexture(gl.TEXTURE0 + u); gl.bindTexture(gl.TEXTURE_2D, t) })
+      gl.uniform2f(U('uDispSz'), dsz[0], dsz[1]); gl.uniform1f(U('uLiq'), liqUsed ? 1 : 0)
+      gl.uniform1f(U('uHasSeg'), hasSeg ? 1 : 0); gl.uniform1f(U('uHasLow'), hasLow && L.lB.w ? 1 : 0); gl.uniform1f(U('uHasClean'), hasClean && L.cB.w ? 1 : 0)
+      gl.uniform1f(U('uFrzOn'), frzUsed ? 1 : 0); gl.uniform1f(U('uShowFrz'), o.showFreeze ? 1 : 0)
+      const bo = o.body || { n: 0 }
+      gl.uniform1i(U('uBN'), bo.n); if (bo.n) { gl.uniform4fv(U('uBA'), bo.A); gl.uniform4fv(U('uBB'), bo.B) }
       const { w: sw, h: sh } = src
       const A = o.aspect || sw / sh
       let cw, ch
@@ -218,7 +310,8 @@ void main(){
       const r = (o.rot * Math.PI) / 180, c = Math.abs(Math.cos(r)), s = Math.abs(Math.sin(r))
       const k = Math.min(1, sw / (cw * c + ch * s), sh / (cw * s + ch * c))
       cw *= k; ch *= k
-      const W = Math.max(1, Math.round(cw)), H = Math.max(1, Math.round(ch))
+      const sc = Math.min(1, o.scale || 1) // the preview is drawn at screen resolution; exports at full size
+      const W = Math.max(1, Math.round(cw * sc)), H = Math.max(1, Math.round(ch * sc))
       if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H }
       gl.viewport(0, 0, canvas.width, canvas.height)
       last = { cw, ch, r, sw, sh }
@@ -233,6 +326,15 @@ void main(){
       gl.uniform1i(U('uMot'), mo.id); gl.uniform1f(U('uMotAmt'), mo.amt); gl.uniform1f(U('uT'), mo.t)
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
     },
+    // crop size (full resolution) for a ratio + straighten angle, without drawing
+    cropOf(aspect, rotDeg) {
+      const { w: sw, h: sh } = src, A = aspect || sw / sh
+      let cw, ch
+      if (sw / sh > A) { ch = sh; cw = ch * A } else { cw = sw; ch = cw / A }
+      const r = (rotDeg * Math.PI) / 180, c = Math.abs(Math.cos(r)), s = Math.abs(Math.sin(r)), k = Math.min(1, sw / (cw * c + ch * s), sh / (cw * s + ch * c))
+      return [cw * k, ch * k]
+    },
+    lastCrop: () => (last ? [last.cw, last.ch] : [src.w, src.h]),
     // display position (0..1, top-left origin) -> source pixel (ignores reshape warp)
     mapPoint(nx, ny) {
       const { cw, ch, r, sw, sh } = last

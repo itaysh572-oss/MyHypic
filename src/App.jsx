@@ -1,6 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createRenderer, zeroField, cropSnap, pasteSnap, dispPx } from './gl'
-import { loadLandmarker, loadSegmenter, segMasks, buildMask, buildOps, small, NO_OPS } from './face'
+import { loadLandmarker, loadSegmenter, loadPose, mainPose, segMasks, buildMask, buildOps, byFaceSize, small, NO_OPS } from './face'
+import { bodyOps, BODY_DEFAULT, NO_BODY } from './body'
+import { interpret } from './ai'
 import { COLOR_DEFAULT, PORTRAIT_DEFAULT, SHAPE_DEFAULT } from './presets'
 import { LOOKS, COLOR_KEYS, applyLooks } from './studio'
 import { Icon } from './icons'
@@ -16,16 +18,21 @@ const RATIOS = { original: 0, '1:1': 1, '4:5': 0.8, '3:4': 0.75, '9:16': 9 / 16,
 const HAIR = [['Black', '#1a1a1a'], ['Brown', '#4b2e1e'], ['Chestnut', '#8b5a2b'], ['Honey', '#d4a76a'], ['Platinum', '#f2e1b3'], ['Red', '#b3261e'], ['Pink', '#e8559a'], ['Violet', '#7b4dff'], ['Blue', '#2e7bff'], ['Mint', '#25c9a5']]
 const MOTIONS = [['none', 'None', 0], ['zoomin', 'Zoom in', 1], ['zoomout', 'Zoom out', 2], ['pan', 'Pan', 3], ['shake', 'Shake', 4], ['pulse', 'Pulse', 5], ['glitch', 'Glitch', 6]]
 const ADJUST = [['exposure', 'Brightness', 'sun'], ['contrast', 'Contrast', 'contrast'], ['saturation', 'Saturation', 'drop'], ['vibrance', 'Vibrance', 'vibrance'], ['warmth', 'Warmth', 'temp'], ['tint', 'Tint', 'tint'], ['highlights', 'Highlights', 'highlights'], ['shadows', 'Shadows', 'shadows'], ['fade', 'Fade', 'fade'], ['sharpen', 'Sharpen', 'sharpen'], ['vignette', 'Vignette', 'vignette'], ['grain', 'Grain', 'grain']]
-const UNIPOLAR = new Set(['fade', 'sharpen', 'vignette', 'grain', 'smooth', 'teeth', 'eyesBright'])
-const RETOUCH = [['auto', 'Auto', 'auto'], ['smooth', 'Smooth', 'smooth'], ['heal', 'Blemish', 'heal'], ['teeth', 'Teeth', 'teeth'], ['eyesBright', 'Bright eyes', 'eyes']]
-const LIQUIFY = [['push', 'Push', 'push'], ['bloat', 'Bloat', 'bloat'], ['pucker', 'Pucker', 'pucker'], ['twirl', 'Twirl', 'twirl'], ['restore', 'Restore', 'restore']]
+const UNIPOLAR = new Set(['fade', 'sharpen', 'vignette', 'grain', 'smooth', 'teeth', 'eyesBright', 'hairRemove', 'bgBlur', 'bgBW', 'bgDim'])
+const RETOUCH = [['auto', 'Auto', 'auto'], ['smooth', 'Smooth', 'smooth'], ['hairRemove', 'Hair remover', 'razor'], ['heal', 'Blemish', 'heal'], ['teeth', 'Teeth', 'teeth'], ['eyesBright', 'Bright eyes', 'eyes']]
+const LIQUIFY = [['push', 'Push', 'push'], ['bloat', 'Grow', 'bloat'], ['pucker', 'Shrink', 'pucker'], ['twirl', 'Twirl', 'twirl'], ['restore', 'Restore', 'restore']]
+const FREEZE = [['protect', 'Protect', 'freeze'], ['unprotect', 'Unprotect', 'unfreeze']]
+const BODY = [['muscle', 'Muscle', 'muscle'], ['arms', 'Arms', 'muscle'], ['armLen', 'Long arms', 'armlen'], ['shoulders', 'Shoulders', 'shoulders'], ['chest', 'Chest', 'chest'], ['waist', 'Waist', 'waist'], ['hips', 'Hips', 'hips'], ['legs', 'Long legs', 'legs'], ['slim', 'Slim', 'slim'], ['head', 'Head', 'head']]
+const BODY_HINT = { muscle: 'Bigger arms, shoulders and chest together', arms: 'Thicker arms along the bone', armLen: 'Stretch both arms', shoulders: 'Wider shoulders', chest: 'Bigger chest', waist: 'Right = slimmer waist', hips: 'Right = slimmer hips', legs: 'Longer legs', slim: 'Slimmer arms, waist, hips and thighs', head: 'Bigger or smaller head' }
+const BG = [['bgBlur', 'Blur', 'bg'], ['bgBW', 'B&W', 'contrast'], ['bgDim', 'Darken', 'shadows']]
+const AI_SUGGEST = ['Make my arms bigger', 'Wider shoulders and slimmer waist', 'Remove body hair', 'Smooth my skin', 'Blur the background', 'Golden hour vibe', 'Make me taller', 'Stretch out my arms']
 const FACE = [['slim', 'Slim face', 'slim'], ['eyes', 'Eyes', 'eyes'], ['nose', 'Nose', 'nose'], ['lips', 'Lips', 'lips'], ['smile', 'Smile', 'smile']]
-const CATS = [['filters', 'Filters', 'filters'], ['adjust', 'Adjust', 'adjust'], ['retouch', 'Retouch', 'retouch'], ['reshape', 'Reshape', 'reshape'], ['hair', 'Hair', 'hair'], ['crop', 'Crop', 'crop'], ['motion', 'Motion', 'motion'], ['video', 'Video', 'video']]
-const DEFAULT_ITEM = { filters: null, adjust: 'exposure', retouch: 'smooth', reshape: 'push', hair: null, crop: 'original', motion: 'none', video: 'trimStart' }
+const CATS = [['ai', 'AI', 'ai'], ['body', 'Body', 'body'], ['reshape', 'Reshape', 'reshape'], ['face', 'Face', 'slim'], ['retouch', 'Retouch', 'retouch'], ['filters', 'Filters', 'filters'], ['adjust', 'Adjust', 'adjust'], ['background', 'Background', 'bg'], ['hair', 'Hair', 'hair'], ['crop', 'Crop', 'crop'], ['motion', 'Motion', 'motion'], ['video', 'Video', 'video']]
+const DEFAULT_ITEM = { ai: null, body: 'muscle', face: 'slim', filters: null, adjust: 'exposure', retouch: 'smooth', reshape: 'push', background: 'bgBlur', hair: null, crop: 'original', motion: 'none', video: 'trimStart' }
 const rgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) / 255)
 const fmt = t => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`
 const ZERO = Object.fromEntries(COLOR_KEYS.map(k => [k, 0]))
-const PARAMS0 = { adj: { ...COLOR_DEFAULT, ...PORTRAIT_DEFAULT }, shape: SHAPE_DEFAULT, ratio: 'original', rot: 0, hairHex: '#7b4dff', hairAmt: 0, look: null, lookAmt: 1, mot: 0, motAmt: 1, protect: true }
+const PARAMS0 = { adj: { ...COLOR_DEFAULT, ...PORTRAIT_DEFAULT }, shape: SHAPE_DEFAULT, body: BODY_DEFAULT, ratio: 'original', rot: 0, hairHex: '#7b4dff', hairAmt: 0, look: null, lookAmt: 1, mot: 0, motAmt: 1, protect: true }
 
 // ---------- small UI pieces ----------
 function HSlider({ label, value, min, max, step = .01, onChange, onCommit, show = v => Math.round(v * 100), bipolar, caption }) {
@@ -65,13 +72,14 @@ export default function App() {
   const cv = useRef(), rend = useRef(), base = useRef(), lm = useRef(), drag = useRef(false), fileIn = useRef()
   const vid = useRef(null), vsrc = useRef(null), vlmk = useRef(null), lmkP = useRef(), segP = useRef(), dirty = useRef(true), exp = useRef(null), t0 = useRef(0), n = useRef(0), trk = useRef(null), fr = useRef(0), mainEl = useRef(), last = useRef(), st = useRef({})
   const ringEl = useRef(), hist = useRef([]), redo = useRef([]), cur = useRef(null), tick = useRef(0), ptrs = useRef(new Map()), gest = useRef(null), viewRef = useRef({ z: 1, x: 0, y: 0 }), maskC = useRef(null), segC = useRef(null), field = useRef(null), ringT = useRef(0)
+  const poseRef = useRef(null), poseL = useRef(null), poseFor = useRef(-1), frzC = useRef(null), imgVer = useRef(0), preKey = useRef(''), bodyMemo = useRef({ k: '', v: NO_BODY }), stats = useRef(null), boxSize = useRef([0, 0]), aiLast = useRef([]), aiIn = useRef()
   const vmaskC = useRef(null), healC = useRef(null), seq = useRef(0), session = useRef(null), committed = useRef(PARAMS0), pRef = useRef(PARAMS0), pendingCommit = useRef(false), loadId = useRef(0)
   // ---------- state ----------
   const [p, setP] = useState(PARAMS0)
   const [cat, setCat] = useState(null), [item, setItem] = useState(null), [mode, setMode] = useState('photo')
   const [compare, setCompare] = useState(false), [view, setView] = useState({ z: 1, x: 0, y: 0 }), [canUndo, setCanUndo] = useState([false, false])
   const [brush, setBrush] = useState(20), [lsize, setLsize] = useState(60), [lstr, setLstr] = useState(.8)
-  const [segOK, setSegOK] = useState(false), [faceOK, setFaceOK] = useState(false), [thumbs, setThumbs] = useState({})
+  const [segOK, setSegOK] = useState(false), [faceOK, setFaceOK] = useState(false), [thumbs, setThumbs] = useState({}), [poseOK, setPoseOK] = useState(null), [aiLog, setAiLog] = useState([]), [aiText, setAiText] = useState(''), [aiBusy, setAiBusy] = useState(false), [aiN, setAiN] = useState(0)
   const [animate, setAnimate] = useState(false), [dur, setDur] = useState(3)
   const [trim, setTrim] = useState([0, 1]), [speed, setSpeed] = useState(1), [muted, setMuted] = useState(false), [vt, setVt] = useState(0), [vd, setVd] = useState(0), [playing, setPlaying] = useState(false)
   const [toast, setToast] = useState(''), [has, setHas] = useState(false), [busy, setBusy] = useState(false), [sheet, setSheet] = useState(false), [restoring, setRestoring] = useState(false)
@@ -79,8 +87,8 @@ export default function App() {
 
   const eff = { ...p.adj, ...applyLooks(Object.fromEntries(COLOR_KEYS.map(k => [k, p.adj[k]])), p.look ? [{ id: p.look, weight: 1 }] : [], p.lookAmt) }
   const protectOn = p.protect && segOK && mode === 'photo'
-  st.current = { adj: eff, shape: p.shape, ratio: p.ratio, rot: p.rot, compare, hair: { col: rgb(p.hairHex), amt: segOK ? p.hairAmt : 0 }, mot: p.mot, motAmt: p.motAmt, animate, trim, mode, has, dur, protect: protectOn }
-  useEffect(() => { dirty.current = true }, [p, compare, has, mode, segOK, faceOK])
+  st.current = { cat, adj: eff, body: p.body, showFreeze: cat === 'reshape' && (item === 'protect' || item === 'unprotect'), shape: p.shape, ratio: p.ratio, rot: p.rot, compare, hair: { col: rgb(p.hairHex), amt: segOK ? p.hairAmt : 0 }, mot: p.mot, motAmt: p.motAmt, animate, trim, mode, has, dur, protect: protectOn }
+  useEffect(() => { dirty.current = true }, [p, compare, has, mode, segOK, faceOK, poseOK, cat, item, view])
   useEffect(() => { if (vid.current) { vid.current.playbackRate = speed; vid.current.muted = muted } }, [speed, muted])
   useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(''), 2600); return () => clearTimeout(t) }, [toast])
   // param edits are committed to history after the render that applied them
@@ -97,9 +105,9 @@ export default function App() {
       if (st.current.has) {
         rend.current.setImage(st.current.mode === 'video' ? (vsrc.current || vid.current) : base.current); if (st.current.mode !== 'video') rend.current.setOriginal(base.current); rend.current.liqInit()
         if (field.current) rend.current.liqRestore(field.current)
-        rend.current.setMask(maskC.current); rend.current.setHair(segC.current)
+        rend.current.setMask(maskC.current); rend.current.setHair(segC.current); if (frzC.current) rend.current.setFreeze(frzC.current)
       }
-      setRestoring(false); dirty.current = true
+      preKey.current = ''; setRestoring(false); dirty.current = true
     }
     c.addEventListener('webglcontextlost', onLost); c.addEventListener('webglcontextrestored', onRestored)
     const onWheel = e => {
@@ -108,6 +116,8 @@ export default function App() {
       zoomAbout(e.clientX, e.clientY, v, z)
     }
     mainEl.current.addEventListener('wheel', onWheel, { passive: false })
+    const ro = new ResizeObserver(([e]) => { boxSize.current = [e.contentRect.width, e.contentRect.height]; dirty.current = true })
+    ro.observe(mainEl.current); { const r = mainEl.current.getBoundingClientRect(); boxSize.current = [r.width, r.height] }
     lmkP.current = loadLandmarker().catch(() => null)
     const typing = e => /INPUT|TEXTAREA|SELECT/.test(e.target.tagName) && e.target.type !== 'range'
     // Space = hold to compare (preventDefault on both keys, or a focused button would also get clicked); Ctrl/Cmd+Z = undo
@@ -134,13 +144,11 @@ export default function App() {
       } else if (S.animate || exp.current === 'photo') t = ((performance.now() - t0.current) / (S.dur * 1000)) % 1
       else if (!dirty.current) return
       dirty.current = false
-      const [w, h] = srcWH()
-      const ops = lm.current ? buildOps(lm.current, w / h, S.shape) : NO_OPS
-      rend.current.draw({ adj: S.adj, ops, aspect: RATIOS[S.ratio], rot: S.rot, compare: S.compare, hair: S.hair, protect: S.protect, mot: { id: S.mot, amt: S.motAmt, t } })
+      drawFrame(exp.current ? 1 : null, t)
       if (exp.current) { fr.current++; trk.current?.requestFrame?.() }
     }
     loop()
-    return () => { cancelAnimationFrame(raf); removeEventListener('keydown', kd); removeEventListener('keyup', ku); c.removeEventListener('webglcontextlost', onLost); c.removeEventListener('webglcontextrestored', onRestored) }
+    return () => { cancelAnimationFrame(raf); removeEventListener('keydown', kd); removeEventListener('keyup', ku); ro.disconnect(); c.removeEventListener('webglcontextlost', onLost); c.removeEventListener('webglcontextrestored', onRestored) }
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   function faceVideo(v, S) {
@@ -150,6 +158,31 @@ export default function App() {
       const f = vlmk.current.detectForVideo(small(v, 512), performance.now()).faceLandmarks[0]
       if (f) { lm.current = f; vmaskC.current = buildMask(f, v.videoWidth, v.videoHeight, vmaskC.current || undefined); setMaskC(vmaskC.current) }
     } catch { /* skip this frame */ }
+  }
+  // one frame: refresh the skin / hair-removal layers if needed, build the warps, draw at screen resolution (or full size for export)
+  function drawFrame(scale, t = 0) {
+    const S = st.current, R = rend.current, [w, h] = srcWH()
+    const needPre = S.adj.smooth > 0 || S.adj.hairRemove > 0
+    if (needPre) {
+      const key = `${imgVer.current}|${S.adj.hairRemove > 0}|${S.mode === 'video' ? n.current : 0}`
+      if (key !== preKey.current) {
+        const fw = lm.current ? Math.abs(lm.current[454].x - lm.current[234].x) * w : w * .2
+        R.prepass({ hair: S.adj.hairRemove > 0, hairPx: Math.max(2, w * .0017), smoothPx: Math.max(4, fw * .055) })
+        preKey.current = key
+      }
+    }
+    const ops = lm.current ? buildOps(lm.current, w / h, S.shape) : NO_OPS
+    const bk = poseRef.current && JSON.stringify(S.body) + w + h
+    if (bodyMemo.current.k !== bk) bodyMemo.current = { k: bk, v: poseRef.current ? bodyOps(poseRef.current, w / h, S.body) : NO_BODY }
+    const aspect = RATIOS[S.ratio], [cw, ch] = R.cropOf(aspect, S.rot)
+    // size the canvas on screen ourselves, and draw only as many pixels as the screen shows (x zoom), never more than the photo has
+    const [bw, bh] = boxSize.current, fit = Math.min((bw - 24) / cw, (bh - 24) / ch, 1e9)
+    const dispW = Math.max(1, cw * fit), dispH = Math.max(1, ch * fit), z = viewRef.current.z
+    const zq = z <= 1.01 ? 1 : Math.min(4, 2 ** Math.ceil(Math.log2(z))), dpr = Math.min(2, window.devicePixelRatio || 1)
+    const sc = scale ?? Math.min(1, dispW * dpr * zq / cw)
+    const c = cv.current
+    if (c.style.width !== dispW + 'px') { c.style.width = dispW + 'px'; c.style.height = dispH + 'px' }
+    R.draw({ adj: S.adj, ops, body: bodyMemo.current.v, aspect, rot: S.rot, compare: S.compare, hair: S.hair, protect: S.protect, showFreeze: S.showFreeze, scale: sc, mot: { id: S.mot, amt: S.motAmt, t } })
   }
   const srcWH = () => st.current.mode === 'video'
     ? (vsrc.current ? [vsrc.current.width, vsrc.current.height] : [vid.current.videoWidth, vid.current.videoHeight])
@@ -172,20 +205,22 @@ export default function App() {
     const b = document.createElement('canvas'); b.width = Math.round(im.naturalWidth * k); b.height = Math.round(im.naturalHeight * k)
     b.getContext('2d', { willReadFrequently: true }).drawImage(im, 0, 0, b.width, b.height); im.src = ''
     if (base.current && base.current !== b) { base.current.width = base.current.height = 0 } // free the previous photo right away (iOS counts canvas memory)
-    base.current = b; lm.current = null; vsrc.current = null; setSegOK(false); setFaceOK(false); setThumbs({})
+    base.current = b; lm.current = null; vsrc.current = null; poseRef.current = null; poseFor.current = -1; setPoseOK(null); frzC.current = null; rend.current.setFreeze(null); imgVer.current++; setSegOK(false); setFaceOK(false); setThumbs({}); setAiLog([]); aiLast.current = []
+    stats.current = photoStats(b)
     rend.current.setImage(b); rend.current.setOriginal(b); freshEdit(); setMaskC(null); setSegC(null); setMode('photo'); setHas(true); setCat(null)
     setToast('Detecting face…')
     await new Promise(r => setTimeout(r, 30)) // let the photo appear first
     const L = await lmkP.current
     if (id !== loadId.current) return
-    let face = null
-    try { face = L?.detect(small(b)).faceLandmarks[0] } catch { /* detector failed: face tools stay off */ }
-    if (face) { lm.current = face; maskC.current = buildMask(face, b.width, b.height, maskC.current || undefined); rend.current.setMask(maskC.current); setFaceOK(true); setToast('') }
+    let faces = []
+    try { faces = byFaceSize(L?.detect(small(b)).faceLandmarks) } catch { /* detector failed: face tools stay off */ }
+    if (faces.length) { lm.current = faces[0]; maskC.current = buildMask(faces, b.width, b.height, maskC.current || undefined); rend.current.setMask(maskC.current); setFaceOK(true); setToast(faces.length > 1 ? `${faces.length} faces found` : '') }
     else setToast(L ? 'No face found — face tools are off' : '')
     makeThumbs(b)
     segP.current ??= loadSegmenter().catch(() => null)
     const sg = await segP.current
     if (sg && id === loadId.current) try { setSegC(segMasks(sg, b)); setSegOK(true) } catch { /* no hair / person mask */ }
+    if (id === loadId.current && (st.current.cat === 'body')) ensurePose()
     dirty.current = true
   }
   async function loadVideo(f) {
@@ -193,7 +228,7 @@ export default function App() {
     const v = vid.current; v.pause(); v.src = URL.createObjectURL(f); v.muted = muted
     await new Promise((res, rej) => { v.onloadeddata = res; v.onerror = () => rej(new Error('this video format is not supported')) })
     if (!isFinite(v.duration)) { v.currentTime = 1e101; await new Promise(r => (v.ontimeupdate = r)); v.ontimeupdate = null }
-    v.currentTime = 0; lm.current = null; setSegOK(false); setFaceOK(false)
+    v.currentTime = 0; lm.current = null; poseRef.current = null; setPoseOK(null); frzC.current = null; rend.current.setFreeze(null); imgVer.current++; setSegOK(false); setFaceOK(false); setAiLog([])
     const k = Math.min(1, VIDEO_SIDE / Math.max(v.videoWidth, v.videoHeight))
     if (k < 1) { const c = document.createElement('canvas'); c.width = Math.round(v.videoWidth * k); c.height = Math.round(v.videoHeight * k); c.getContext('2d').drawImage(v, 0, 0, c.width, c.height); vsrc.current = c } else vsrc.current = null
     if (base.current) { base.current.width = base.current.height = 0 }
@@ -201,6 +236,32 @@ export default function App() {
     setVd(v.duration); setTrim([0, v.duration]); setVt(0); setMode('video'); setHas(true); setPlaying(false); setCat(null)
     setToast('Video loaded'); makeThumbs(vsrc.current || v)
     vlmk.current ??= await loadLandmarker('VIDEO').catch(() => null)
+  }
+  // body pose: the model loads the first time a body tool is used, then each photo is scanned once
+  async function ensurePose() {
+    if (st.current.mode !== 'photo' || !base.current) return null
+    if (poseFor.current === imgVer.current) return poseRef.current
+    const id = imgVer.current; setPoseOK('busy')
+    try {
+      poseL.current ??= loadPose()
+      const P = await poseL.current
+      if (id !== imgVer.current) return null
+      const pose = mainPose(P.detect(small(base.current)))
+      poseRef.current = pose; poseFor.current = id; setPoseOK(!!pose); dirty.current = true
+      if (!pose) setToast('No body found — Body tools need a person with shoulders in view')
+      return pose
+    } catch { poseL.current = null; setPoseOK(false); setToast('Could not load the body model — check your connection'); return null }
+  }
+  // brightness / contrast stats of the photo, for one-tap Auto
+  function photoStats(src) {
+    const c = small(src, 160), d = c.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, c.width, c.height).data
+    let sum = 0, sq = 0, dark = 0, n = d.length / 4
+    for (let i = 0; i < d.length; i += 4) { const l = (d[i] * .299 + d[i + 1] * .587 + d[i + 2] * .114) / 255; sum += l; sq += l * l; if (l < .12) dark++ }
+    const mean = sum / n; return { mean, std: Math.sqrt(Math.max(0, sq / n - mean * mean)), dark: dark / n }
+  }
+  const autoVals = () => {
+    const s0 = stats.current || { mean: .5, std: .22, dark: 0 }, r = v => Math.round(v * 100) / 100
+    return { exposure: r(clampN(Math.log2(.48 / Math.max(.05, s0.mean)) * .55, -.5, .6)), contrast: r(clampN((.24 / Math.max(.05, s0.std) - 1) * .35, -.15, .3)), shadows: r(clampN(s0.dark * 2.2, 0, .45)), vibrance: .18, sharpen: .12 }
   }
   // filter previews rendered from the user's own photo with a tiny throwaway renderer
   function makeThumbs(src) {
@@ -244,6 +305,7 @@ export default function App() {
   function applyEntry(e, dir) {
     if (e.t === 'liq') { const s = dir < 0 ? e.before : e.after; rend.current.liqRestore(s); pasteSnap(field.current, s) }
     else if (e.t === 'heal') applyPatches(dir < 0 ? [...e.before].reverse() : e.after)
+    else if (e.t === 'frz') frzPatches(dir < 0 ? [...e.before].reverse() : e.after)
     else setParams(dir < 0 ? e.before : e.after)
     dirty.current = true
   }
@@ -263,6 +325,8 @@ export default function App() {
     commit()
     session.current = { seq: seq.current, params: pRef.current, field: field.current?.b.slice(), trimmed: false }
     setCat(c); setItem(DEFAULT_ITEM[c] ?? (c === 'filters' ? p.look : null))
+    if (c === 'body') ensurePose()
+    if (c === 'ai') setTimeout(() => aiIn.current?.focus(), 250)
   }
   function closeCat(keep) {
     if (drag.current) return
@@ -301,13 +365,14 @@ export default function App() {
   // ---------- brushes ----------
   const pt = e => { const r = cv.current.getBoundingClientRect(); return rend.current.mapPoint((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height) }
   const liqMode = cat === 'reshape' && item in MODE_ID ? item : null
-  const tool = has ? (mode === 'photo' && cat === 'retouch' && item === 'heal' ? 'heal' : liqMode ? 'liq' : null) : null
+  const frzMode = cat === 'reshape' && (item === 'protect' || item === 'unprotect')
+  const tool = has ? (mode === 'photo' && cat === 'retouch' && item === 'heal' ? 'heal' : liqMode ? 'liq' : frzMode ? 'frz' : null) : null
   // brush size is relative to the on-screen photo, so zooming in gives finer control
-  const rad = (t = tool) => Math.max(2, (t === 'liq' ? lsize : brush) * srcWH()[0] / 1000 / viewRef.current.z)
+  const rad = (t = tool) => Math.max(2, (t === 'heal' ? brush : lsize) * srcWH()[0] / 1000 / viewRef.current.z)
   function hideRing() { if (ringEl.current) ringEl.current.style.display = 'none' }
   function showRing(x, y, t = tool) {
     const el = ringEl.current; if (!el || !t) return hideRing()
-    const m = mainEl.current.getBoundingClientRect(), c = cv.current.getBoundingClientRect(), rr = rad(t) * c.width / cv.current.width
+    const m = mainEl.current.getBoundingClientRect(), c = cv.current.getBoundingClientRect(), rr = rad(t) * c.width / rend.current.lastCrop()[0]
     Object.assign(el.style, { display: 'block', left: x - m.left - rr + 'px', top: y - m.top - rr + 'px', width: rr * 2 + 'px', height: rr * 2 + 'px' })
   }
   useEffect(() => { // preview the brush size in the middle of the photo while the size slider moves
@@ -335,6 +400,20 @@ export default function App() {
     g.globalCompositeOperation = 'destination-in'; g.fillStyle = gr; g.fillRect(0, 0, size, size)
     ctx.drawImage(t, x - r, y - r); rend.current.patchImage(ctx.getImageData(x0, y0, w, h), x0, y0); dirty.current = true
   }
+  // Protect brush: paints a mask (shown in red) that liquify can never move
+  function freezeDab([x, y], erase) {
+    const R = rend.current, [fw, fh] = R.liqSize(), [w, h] = srcWH(), k = fw / w
+    if (!frzC.current) { const c = document.createElement('canvas'); c.width = fw; c.height = fh; const g = c.getContext('2d', { willReadFrequently: true }); g.fillStyle = '#000'; g.fillRect(0, 0, fw, fh); frzC.current = c; R.setFreeze(c) }
+    const c = frzC.current, g = c.getContext('2d', { willReadFrequently: true }), r = rad('liq') * k, cx = x * k, cy = y * k
+    const x0 = Math.max(0, Math.floor(cx - r)), y0 = Math.max(0, Math.floor(cy - r)), bw = Math.min(fw, Math.ceil(cx + r)) - x0, bh = Math.min(fh, Math.ceil(cy + r)) - y0
+    if (bw < 1 || bh < 1) return
+    cur.current.before.push({ x: x0, y: y0, img: g.getImageData(x0, y0, bw, bh) })
+    const gr = g.createRadialGradient(cx, cy, r * .55, cx, cy, r)
+    gr.addColorStop(0, erase ? 'rgba(0,0,0,1)' : 'rgba(255,255,255,1)'); gr.addColorStop(1, erase ? 'rgba(0,0,0,0)' : 'rgba(255,255,255,0)')
+    g.fillStyle = gr; g.beginPath(); g.arc(cx, cy, r, 0, 7); g.fill()
+    R.patchFreeze(g.getImageData(x0, y0, bw, bh), x0, y0); dirty.current = true
+  }
+  function freezeLine(a, b, erase) { const r = rad('liq'), n = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / (r * .3))); for (let i = 1; i <= n; i++) freezeDab([a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n], erase) }
   function restoreStroke(a, b) {
     const r = rad('liq'), n = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / (r * .12)))
     for (let i = 1; i <= n; i++) rend.current.liqDab(4, a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n, r, lstr * .25)
@@ -349,9 +428,10 @@ export default function App() {
   }
   function beginStroke(e) {
     rend.current.liqBox()
-    cur.current = tool === 'heal' ? { t: 'heal', before: [] } : { t: 'liq', tt: performance.now(), mode: liqMode }
+    cur.current = tool === 'heal' ? { t: 'heal', before: [] } : tool === 'frz' ? { t: 'frz', before: [], erase: item === 'unprotect' } : { t: 'liq', tt: performance.now(), mode: liqMode }
     drag.current = true; last.current = pt(e); showRing(e.clientX, e.clientY)
     if (tool === 'heal') return heal(last.current)
+    if (tool === 'frz') return freezeDab(last.current, cur.current.erase)
     const id = MODE_ID[liqMode]
     if (id === 0) rend.current.pushBegin(...last.current)
     else if (id === 4) restoreStroke(last.current, last.current)
@@ -366,8 +446,9 @@ export default function App() {
       const before = cropSnap(field.current, box), after = rend.current.liqSnapshot(box)
       pasteSnap(field.current, after); pushHist({ t: 'liq', before, after })
     } else if (c.before.length) {
-      const ctx = base.current.getContext('2d', { willReadFrequently: true })
-      pushHist({ t: 'heal', before: c.before, after: c.before.map(q => ({ x: q.x, y: q.y, img: ctx.getImageData(q.x, q.y, q.img.width, q.img.height) })) })
+      const ctx = (c.t === 'frz' ? frzC.current : base.current).getContext('2d', { willReadFrequently: true })
+      pushHist({ t: c.t, before: c.before, after: c.before.map(q => ({ x: q.x, y: q.y, img: ctx.getImageData(q.x, q.y, q.img.width, q.img.height) })) })
+      if (c.t === 'heal') imgVer.current++
     }
   }
   function cancelStroke() { // a second finger landed: it's a pinch, so undo what the first finger did
@@ -375,12 +456,19 @@ export default function App() {
     drag.current = false; cancelAnimationFrame(tick.current); rend.current.pushEnd()
     const c = cur.current; cur.current = null
     if (c.t === 'liq') { const box = rend.current.liqBox(); if (box) rend.current.liqRestore(cropSnap(field.current, box)) }
+    else if (c.t === 'frz') frzPatches([...c.before].reverse())
     else applyPatches([...c.before].reverse())
     dirty.current = true
   }
   function applyPatches(list) {
     const ctx = base.current.getContext('2d', { willReadFrequently: true })
     for (const q of list) { ctx.putImageData(q.img, q.x, q.y); rend.current.patchImage(q.img, q.x, q.y) }
+    imgVer.current++
+  }
+  function frzPatches(list) {
+    if (!frzC.current) return
+    const ctx = frzC.current.getContext('2d', { willReadFrequently: true })
+    for (const q of list) { ctx.putImageData(q.img, q.x, q.y); rend.current.patchFreeze(q.img, q.x, q.y) }
   }
   function resetLiq() {
     if (drag.current) return
@@ -404,6 +492,7 @@ export default function App() {
     for (const ev of list) {
       const q = pt(ev)
       if (cur.current?.t === 'heal') heal(q)
+      else if (cur.current?.t === 'frz') freezeLine(last.current, q, cur.current.erase)
       else if (id === 0) { rend.current.pushTo(q[0], q[1], rad('liq'), lstr); dirty.current = true }
       else if (id === 4) restoreStroke(last.current, q)
       last.current = q
@@ -426,14 +515,18 @@ export default function App() {
   }
   async function save(type) {
     setSheet(false); commit()
+    drawFrame(1) // full resolution for the file, then the preview goes back to screen size
     const blob = await new Promise(r => cv.current.toBlob(r, type, 0.95))
+    dirty.current = true
     if (!blob) return setToast('Could not save — try again')
     deliver(blob, 'edit.' + (type === 'image/png' ? 'png' : 'jpg'))
   }
   async function exportClip() {
     setSheet(false)
     if (exp.current || typeof MediaRecorder === 'undefined') return setToast('Video export is not supported in this browser')
-    const v = vid.current, isPhoto = mode === 'photo', stream = cv.current.captureStream(window.CanvasCaptureMediaStreamTrack?.prototype.requestFrame ? 0 : 30)
+    const v = vid.current, isPhoto = mode === 'photo'
+    exp.current = isPhoto ? 'photo' : 'video'; drawFrame(1, 0) // full size BEFORE recording starts: the video size must never change mid-file
+    const stream = cv.current.captureStream(window.CanvasCaptureMediaStreamTrack?.prototype.requestFrame ? 0 : 30)
     trk.current = stream.getVideoTracks()[0]
     if (!isPhoto) {
       if (!muted) (v.captureStream?.() || new MediaStream()).getAudioTracks().forEach(t => stream.addTrack(t))
@@ -443,7 +536,7 @@ export default function App() {
     const rec = new MediaRecorder(stream, { mimeType: mt, videoBitsPerSecond: 5e6 }), chunks = []
     rec.ondataavailable = e => e.data.size && chunks.push(e.data)
     const stopped = new Promise(r => (rec.onstop = r))
-    exp.current = isPhoto ? 'photo' : 'video'; dirty.current = true; setBusy(true); rec.start(200)
+    dirty.current = true; setBusy(true); rec.start(200)
     fr.current = 0; const started = performance.now()
     if (isPhoto) { while ((performance.now() - started < dur * 1000 || fr.current < 8) && performance.now() - started < dur * 4000) await new Promise(r => setTimeout(r, 50)) }
     else await new Promise(r => { const iv = setInterval(() => { if (v.currentTime >= trim[1] || v.ended) { clearInterval(iv); r() } }, 40) })
@@ -454,21 +547,56 @@ export default function App() {
     deliver(new Blob(chunks, { type: mt }), 'clip.' + (mt.includes('mp4') ? 'mp4' : 'webm'))
   }
 
+  // ---------- AI mode ----------
+  async function submitAI(text) {
+    const q = String(text || '').trim(); if (!q || aiBusy) return
+    setAiBusy(true); setAiText('')
+    try {
+      let r = interpret(q, pRef.current, { hasFace: faceOK, hasSeg: segOK, auto: autoVals, last: aiLast.current })
+      let reply = r.reply
+      if (r.action === 'undo') undoAct()
+      else if (r.action === 'reset') { commit(); if (field.current?.b.some((v, i) => (i % 4 === 0 || i % 4 === 2) ? v !== 128 : v !== 0)) resetLiq(); edit(() => ({ ...PARAMS0, protect: pRef.current.protect })) }
+      else {
+        if (r.needsPose) {
+          if (mode !== 'photo') { r = interpret(q, pRef.current, { hasFace: faceOK, hasSeg: segOK, auto: autoVals, last: aiLast.current, hasBody: false }); reply = r.reply.replace('no body found in this photo', 'body tools work on photos') }
+          else {
+            if (poseFor.current !== imgVer.current) setAiLog(l => [...l, { q, a: 'Finding your body…', pending: true }])
+            const pose = await ensurePose()
+            setAiLog(l => l.filter(x => !x.pending))
+            if (!pose) { r = interpret(q, pRef.current, { hasFace: faceOK, hasSeg: segOK, auto: autoVals, last: aiLast.current, hasBody: false }); reply = r.reply }
+          }
+        }
+        edit(() => r.params); aiLast.current = r.last
+      }
+      setAiLog(l => [...l.slice(-5), { q, a: reply }]); setAiN(x => x + 1)
+    } finally { setAiBusy(false) }
+  }
   // ---------- control panel for the open tool ----------
   const A = k => ({ value: p.adj[k], set: v => live(q => ({ ...q, adj: { ...q.adj, [k]: v } })) })
   const pick = (id, fn) => { setItem(id); fn?.() }
   function controls() {
     const S = (label, value, onChange, o = {}) => <HSlider key={label} label={label} value={value} onChange={onChange} onCommit={commit} {...o} />
     if (cat === 'filters') return p.look ? S('Filter intensity', p.lookAmt, v => live(q => ({ ...q, lookAmt: v })), { min: 0, max: 1 }) : <Hint>Pick a filter</Hint>
+    if (cat === 'adjust' && item === 'auto') return <Hint>Light and colour set automatically — fine-tune with the other sliders</Hint>
     if (cat === 'adjust') { const a = A(item); return S(ADJUST.find(x => x[0] === item)[1], a.value, a.set, UNIPOLAR.has(item) ? { min: 0, max: 1 } : { min: -1, max: 1, bipolar: true }) }
     if (cat === 'retouch') {
       if (item === 'heal') return mode === 'photo' ? S('Brush size', brush, setBrush, { min: 5, max: 60, step: 1, show: v => Math.round(v) }) : <Hint>Blemish brush works on photos</Hint>
       if (item === 'auto') { const k = clampN(p.adj.smooth / .45, 0, 1); return S('Auto intensity', k, v => live(q => ({ ...q, adj: { ...q.adj, smooth: .45 * v, teeth: .35 * v, eyesBright: .3 * v, sharpen: .2 * v } })), { min: 0, max: 1 }) }
+      if (item === 'hairRemove') { const a = A(item); return <>{S('Hair remover', a.value, a.set, { min: 0, max: 1 })}<div className="text-[11px] text-[#8e8e93] -mt-1 pb-1">Removes body hair and stubble on skin. Full beards get lighter, not erased.</div></> }
       const a = A(item); return S(RETOUCH.find(x => x[0] === item)[1], a.value, a.set, { min: 0, max: 1 })
     }
+    if (cat === 'body') {
+      if (mode !== 'photo') return <Hint>Body tools work on photos</Hint>
+      if (poseOK === 'busy' || poseOK === null) return <Hint>Finding your body…</Hint>
+      if (!poseOK) return <Hint>No body found — the shoulders need to be in the photo</Hint>
+      return <>{S(BODY.find(x => x[0] === item)[1], p.body[item], v => live(q => ({ ...q, body: { ...q.body, [item]: v } })), { min: -1, max: 1, bipolar: true })}<div className="text-[11px] text-[#8e8e93] -mt-1 pb-1">{BODY_HINT[item]}</div></>
+    }
+    if (cat === 'face') return faceOK ? S(FACE.find(x => x[0] === item)[1], p.shape[item], v => live(q => ({ ...q, shape: { ...q.shape, [item]: v } })), { min: -1, max: 1, bipolar: true }) : <Hint>No face found in this {mode}</Hint>
+    if (cat === 'background') return !segOK ? <Hint>{mode === 'photo' ? 'Finding the person…' : 'Background tools work on photos'}</Hint> : S(BG.find(x => x[0] === item)[1], p.adj[item], A(item).set, { min: 0, max: 1 })
     if (cat === 'reshape') {
+      if (frzMode) return <>{S('Size', lsize, setLsize, { min: 10, max: 200, step: 1, show: v => Math.round(v / 2), caption: 'Size' })}<div className="text-[11px] text-[#8e8e93] -mt-1 pb-1">{item === 'protect' ? 'Paint over things that must not move (door frames, mirrors, other people)' : 'Paint to remove protection'}</div></>
       if (liqMode) return <>{S('Size', lsize, setLsize, { min: 10, max: 200, step: 1, show: v => Math.round(v / 2), caption: 'Size' })}{S('Strength', lstr, setLstr, { min: .1, max: 1, caption: 'Strength' })}</>
-      return faceOK ? S(FACE.find(x => x[0] === item)[1], p.shape[item], v => live(q => ({ ...q, shape: { ...q.shape, [item]: v } })), { min: -1, max: 1, bipolar: true }) : <Hint>No face found in this {mode}</Hint>
+      return null
     }
     if (cat === 'hair') return mode !== 'photo' ? <Hint>Hair color works on photos</Hint> : !segOK ? <Hint>Finding hair…</Hint> : S('Intensity', p.hairAmt, v => live(q => ({ ...q, hairAmt: v })), { min: 0, max: 1 })
     if (cat === 'crop') return S('Straighten', p.rot, v => live(q => ({ ...q, rot: v })), { min: -30, max: 30, step: .5, bipolar: true, show: v => `${v > 0 ? '+' : ''}${v.toFixed(1).replace('.0', '')}°` })
@@ -495,13 +623,16 @@ export default function App() {
       {LOOKS.map(l => <Tile key={l.id} id={l.id} label={l.name} active={p.look === l.id} onClick={() => { setItem(l.id); edit(q => ({ ...q, look: l.id, lookAmt: q.look === l.id ? q.lookAmt : 1 })) }}>
         {thumbs[l.id] ? <img src={thumbs[l.id]} alt="" className={`w-12 h-12 rounded-full object-cover ${p.look === l.id ? 'ring-2 ring-white ring-offset-2 ring-offset-black' : ''}`} /> : null}</Tile>)}
     </>
-    if (cat === 'adjust') return ADJUST.map(([k, l, ic]) => <Tile key={k} id={k} label={l} icon={ic} active={item === k} dot={p.adj[k] !== 0} onClick={() => pick(k)} />)
-    if (cat === 'retouch') return RETOUCH.map(([k, l, ic]) => <Tile key={k} id={k} label={l} icon={ic} active={item === k} disabled={(k === 'heal' && mode !== 'photo') || (k !== 'heal' && !faceOK)}
+    if (cat === 'body') return BODY.map(([k, l, ic]) => <Tile key={k} id={k} label={l} icon={ic} active={item === k} disabled={mode !== 'photo' || poseOK === false} dot={p.body[k] !== 0} onClick={() => pick(k)} />)
+    if (cat === 'face') return FACE.map(([k, l, ic]) => <Tile key={k} id={k} label={l} icon={ic} active={item === k} disabled={!faceOK} dot={p.shape[k] !== 0} onClick={() => pick(k)} />)
+    if (cat === 'background') return BG.map(([k, l, ic]) => <Tile key={k} id={k} label={l} icon={ic} active={item === k} disabled={!segOK} dot={p.adj[k] > 0} onClick={() => pick(k)} />)
+    if (cat === 'adjust') return [<Tile key="auto" id="auto" label="Auto" icon="wand" active={item === 'auto'} onClick={() => { setItem('auto'); edit(q => ({ ...q, adj: { ...q.adj, ...autoVals() } })) }} />, ...ADJUST.map(([k, l, ic]) => <Tile key={k} id={k} label={l} icon={ic} active={item === k} dot={p.adj[k] !== 0} onClick={() => pick(k)} />)]
+    if (cat === 'retouch') return RETOUCH.map(([k, l, ic]) => <Tile key={k} id={k} label={l} icon={ic} active={item === k} disabled={(k === 'heal' && mode !== 'photo') || (k !== 'heal' && k !== 'hairRemove' && k !== 'smooth' && !faceOK) || (k === 'hairRemove' && !faceOK && !segOK)}
       dot={k === 'auto' ? false : k !== 'heal' && p.adj[k] > 0} onClick={() => pick(k, () => { if (k === 'auto' && !p.adj.smooth) edit(q => ({ ...q, adj: { ...q.adj, smooth: .45 * .7, teeth: .35 * .7, eyesBright: .3 * .7, sharpen: .2 * .7 } })) })} />)
     if (cat === 'reshape') return <>
       {LIQUIFY.map(([k, l, ic]) => <Tile key={k} id={k} label={l} icon={ic} active={item === k} onClick={() => pick(k)} />)}
       <span className="shrink-0 w-px h-10 bg-[#2c2c2e] mx-1 self-start mt-1" />
-      {FACE.map(([k, l, ic]) => <Tile key={k} id={k} label={l} icon={ic} active={item === k} disabled={!faceOK} dot={p.shape[k] !== 0} onClick={() => pick(k)} />)}
+      {FREEZE.map(([k, l, ic]) => <Tile key={k} id={k} label={l} icon={ic} active={item === k} disabled={mode !== 'photo'} onClick={() => pick(k)} />)}
     </>
     if (cat === 'hair') return <>
       <Tile id="nohair" label="None" icon="none" active={!p.hairAmt} onClick={() => edit(q => ({ ...q, hairAmt: 0 }))} disabled={!segOK} />
@@ -526,6 +657,8 @@ export default function App() {
   const catTitle = CATS.find(c => c[0] === cat)?.[1]
   const cats = CATS.filter(c => c[0] !== 'video' || mode === 'video')
 
+  // test / debug hook (read-only helpers + a synchronous draw for timing)
+  if (typeof window !== 'undefined') window.__studio = { src: () => rend.current?.srcSize(), crop: () => rend.current?.lastCrop(), canvas: () => [cv.current.width, cv.current.height], draw: sc => { drawFrame(sc); dirty.current = true }, params: () => pRef.current, pose: () => poseRef.current }
   // ---------- layout ----------
   return (
     <div className="h-full flex flex-col bg-black text-white" onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); load(e.dataTransfer.files[0]) }}>
@@ -548,7 +681,7 @@ export default function App() {
           <span className="text-[12px] text-[#8e8e93]">Everything stays on your device</span>
         </button>}
         <canvas ref={cv} onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp} onPointerLeave={e => e.pointerType === 'mouse' && !drag.current && hideRing()}
-          className="absolute inset-3 m-auto max-w-[calc(100%-1.5rem)] max-h-[calc(100%-1.5rem)]"
+          className="absolute inset-0 m-auto"
           style={{ touchAction: 'none', cursor: tool ? 'none' : view.z > 1 ? 'grab' : 'default', visibility: has ? 'visible' : 'hidden', transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})`, willChange: 'transform' }} />
         <div ref={ringEl} data-testid="brush-ring" className="pointer-events-none absolute rounded-full border-[1.5px] border-white shadow-[0_0_0_1px_rgba(0,0,0,.35)]" style={{ display: 'none' }} />
         {toast && <div role="status" className="absolute top-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-full bg-[#1c1c1e]/95 text-[12px] max-w-[90%] text-center fade-in">{toast}</div>}
@@ -575,15 +708,28 @@ export default function App() {
             <Icon name={ic} size={24} /><span className="text-[11px]">{l}</span></button>)}
         </nav>}
         {has && cat && <div key={cat} className="sheet-in max-w-2xl mx-auto">
-          {cat === 'reshape' && <div className="flex justify-end px-4 pt-1">
+          {(cat === 'reshape' || cat === 'body' || cat === 'face') && <div className="flex justify-end px-4 pt-1">
             <button role="switch" aria-checked={protectOn} aria-label="Protect background" disabled={!segOK || mode !== 'photo'} onClick={() => edit(q => ({ ...q, protect: !q.protect }))}
               className="press flex items-center gap-2 text-[12px] text-[#d1d1d6] disabled:opacity-35">
               <Icon name="shield" size={16} />{mode !== 'photo' ? 'Protect background (photos)' : !segOK ? 'Protect background…' : 'Protect background'}
               <span className={`w-8 h-[18px] rounded-full p-0.5 transition-colors ${protectOn ? 'bg-white' : 'bg-[#3a3a3c]'}`}><span className={`block w-3.5 h-3.5 rounded-full transition-transform ${protectOn ? 'translate-x-3.5 bg-black' : 'bg-white'}`} /></span>
             </button>
           </div>}
+          {cat === 'ai' ? <div className="px-4 pt-3">
+            <div data-testid="ai-log" data-count={aiN} className="max-h-36 overflow-y-auto no-scrollbar flex flex-col gap-2 mb-2" aria-live="polite">
+              {!aiLog.length && <div className="text-[12px] text-[#8e8e93]">Tell me what to change. I use the editor's tools, so I can reshape your body and face, retouch skin, remove hair, and change colour, background and crop.</div>}
+              {aiLog.map((m, i) => <div key={i} className="fade-in"><div className="ml-auto w-fit max-w-[85%] px-3 py-1.5 rounded-2xl rounded-br-md bg-white text-black text-[13px]">{m.q}</div>
+                <div data-testid="ai-reply" className={`mt-1 w-fit max-w-[90%] px-3 py-1.5 rounded-2xl rounded-bl-md bg-[#1c1c1e] text-[13px] ${m.pending ? 'text-[#8e8e93]' : ''}`}>{m.a}</div></div>)}
+            </div>
+            <div className="flex gap-2 overflow-x-auto no-scrollbar pb-2">{AI_SUGGEST.map(x => <button key={x} onClick={() => submitAI(x)} className="press shrink-0 px-3 h-8 rounded-full bg-[#1c1c1e] text-[12px] text-[#d1d1d6]">{x}</button>)}</div>
+            <form className="flex items-center gap-2 pb-2" onSubmit={e => { e.preventDefault(); submitAI(aiText) }}>
+              <input ref={aiIn} aria-label="Ask AI" value={aiText} onChange={e => setAiText(e.target.value)} placeholder="e.g. bigger arms and remove my beard" enterKeyHint="send"
+                className="flex-1 h-10 px-4 rounded-full bg-[#1c1c1e] text-[14px] outline-none placeholder:text-[#636366]" style={{ userSelect: 'text', WebkitUserSelect: 'text' }} />
+              <button aria-label="Send" disabled={!aiText.trim() || aiBusy} className="press w-10 h-10 rounded-full bg-white text-black grid place-items-center disabled:opacity-30"><Icon name="send" size={18} /></button>
+            </form>
+          </div> : <>
           <div className="px-5 pt-2 min-h-[52px]">{controls()}</div>
-          <div className="flex overflow-x-auto no-scrollbar gap-1 px-3 pt-1 pb-2">{items()}</div>
+          <div className="flex overflow-x-auto no-scrollbar gap-1 px-3 pt-1 pb-2">{items()}</div></>}
           {cat === 'reshape' && liqMode && <div className="flex justify-center pb-1"><button onClick={resetLiq} className="press text-[12px] text-[#8e8e93] px-3 py-1">Reset liquify</button></div>}
           <div className="flex items-center h-12 px-2 border-t border-[#1c1c1e]">
             <IconBtn icon="close" label="Cancel" onClick={() => closeCat(false)} />
