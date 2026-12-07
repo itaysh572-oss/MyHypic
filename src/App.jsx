@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
-import { createRenderer } from './gl'
+import { createRenderer, zeroField, cropSnap, pasteSnap, dispPx } from './gl'
 import { loadLandmarker, loadSegmenter, hairMask, buildMask, buildOps, NO_OPS } from './face'
 import { COLOR_DEFAULT, PORTRAIT_DEFAULT, SHAPE_DEFAULT } from './presets'
-import { dab, MODES } from './liquify'
 import { LOOKS, COLOR_KEYS, applyLooks, compilePrompt } from './studio'
 
+const MODES = ['Push', 'Bloat', 'Pucker', 'Twirl', 'Restore'], MODE_ID = { Push: 0, Bloat: 1, Pucker: 2, Twirl: 3, Restore: 4 }
+const clampN = (v, lo, hi) => Math.min(hi, Math.max(lo, v))
 const RATIOS = { Original: 0, '1:1': 1, '4:5': 0.8, '9:16': 9 / 16 }
 const TABS = [['Reshape', '🙂'], ['Skin', '✨'], ['Hair', '💇'], ['Color', '🎨'], ['Motion', '🎬'], ['Crop', '✂️']]
 const MOTIONS = [['None', 0], ['Zoom in', 1], ['Zoom out', 2], ['Pan', 3], ['Shake', 4], ['Pulse', 5], ['Glitch', 6]]
@@ -24,13 +25,14 @@ const Btn = ({ on, children, active, cls = '', ...r }) => (
 const H = ({ children }) => <div className="text-[11px] uppercase tracking-wider text-neutral-500 mb-3 mt-1">{children}</div>
 
 export default function App() {
-  const cv = useRef(), rend = useRef(), base = useRef(), lm = useRef(), undo = useRef([]), drag = useRef(false)
-  const vid = useRef(null), vlmk = useRef(null), lmkP = useRef(), segP = useRef(), dirty = useRef(true), exp = useRef(null), t0 = useRef(0), n = useRef(0), trk = useRef(null), fr = useRef(0), mainEl = useRef(), last = useRef(), hold = useRef(), st = useRef({})
+  const cv = useRef(), rend = useRef(), base = useRef(), lm = useRef(), drag = useRef(false)
+  const vid = useRef(null), vlmk = useRef(null), lmkP = useRef(), segP = useRef(), dirty = useRef(true), exp = useRef(null), t0 = useRef(0), n = useRef(0), trk = useRef(null), fr = useRef(0), mainEl = useRef(), last = useRef(), st = useRef({})
+  const ringEl = useRef(), hist = useRef([]), redo = useRef([]), cur = useRef(null), tick = useRef(0), ptrs = useRef(new Map()), gest = useRef(null), viewRef = useRef({ z: 1, x: 0, y: 0 }), maskC = useRef(null), hairC = useRef(null), field = useRef(null), ringT = useRef(0)
   const [tab, setTab] = useState('Color'), [mode, setMode] = useState('photo')
   const [adj, setAdj] = useState({ ...COLOR_DEFAULT, ...PORTRAIT_DEFAULT }), [shape, setShape] = useState(SHAPE_DEFAULT)
   const [ratio, setRatio] = useState('Original'), [rot, setRot] = useState(0), [compare, setCompare] = useState(false)
   const [healOn, setHealOn] = useState(false), [brush, setBrush] = useState(20), [stack, setStack] = useState([]), [lookAmt, setLookAmt] = useState(1), [lock, setLock] = useState(.7), [note, setNote] = useState('')
-  const [liqOn, setLiqOn] = useState(false), [liqMode, setLiqMode] = useState('Push'), [lsize, setLsize] = useState(60), [lstr, setLstr] = useState(.6), [ring, setRing] = useState(null)
+  const [liqOn, setLiqOn] = useState(true), [liqMode, setLiqMode] = useState('Push'), [lsize, setLsize] = useState(60), [lstr, setLstr] = useState(.8), [view, setView] = useState({ z: 1, x: 0, y: 0 }), [canUndo, setCanUndo] = useState([false, false])
   const [hairHex, setHairHex] = useState('#7b4dff'), [hairAmt, setHairAmt] = useState(0), [hairOK, setHairOK] = useState(false)
   const [mot, setMot] = useState(0), [motAmt, setMotAmt] = useState(1), [animate, setAnimate] = useState(false), [dur, setDur] = useState(3)
   const [trim, setTrim] = useState([0, 1]), [speed, setSpeed] = useState(1), [muted, setMuted] = useState(false), [vt, setVt] = useState(0), [vd, setVd] = useState(0), [playing, setPlaying] = useState(false)
@@ -45,10 +47,30 @@ export default function App() {
 
   useEffect(() => {
     vid.current = document.createElement('video'); vid.current.playsInline = true
-    rend.current = createRenderer(cv.current)
+    try { rend.current = createRenderer(cv.current) } catch (e) { setStatus('This device could not start the graphics engine: ' + e.message); return }
+    const c = cv.current
+    const onLost = e => e.preventDefault() // lets the browser give the GPU context back
+    const onRestored = () => { // phones can drop the GPU context under memory pressure: rebuild everything instead of crashing
+      rend.current = createRenderer(c)
+      if (st.current.has) {
+        rend.current.setImage(st.current.mode === 'video' ? vid.current : base.current); rend.current.liqInit()
+        if (field.current) rend.current.liqRestore(field.current)
+        rend.current.setMask(maskC.current); rend.current.setHair(hairC.current)
+      }
+      dirty.current = true
+    }
+    c.addEventListener('webglcontextlost', onLost); c.addEventListener('webglcontextrestored', onRestored)
+    const onWheel = e => { // trackpad pinch / ctrl+wheel / wheel zoom on desktop
+      if (!st.current.has) return
+      e.preventDefault(); const v = viewRef.current, z = clampN(v.z * Math.exp(-e.deltaY * .0015), 1, 10)
+      zoomAbout(e.clientX, e.clientY, v, z)
+    }
+    mainEl.current.addEventListener('wheel', onWheel, { passive: false })
     lmkP.current = loadLandmarker().catch(e => { setStatus('Face model failed: ' + e.message); return null })
-    const kd = e => { if (e.code === 'Space' && !/INPUT|TEXTAREA/.test(e.target.tagName)) { e.preventDefault(); setCompare(true) } }
-    const ku = e => e.code === 'Space' && setCompare(false)
+    const typing = e => /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)
+    // Space = hold to compare. preventDefault on BOTH keydown and keyup, or a focused button (e.g. "Reset liquify") would also get clicked
+    const kd = e => { if (e.code === 'Space' && !typing(e)) { e.preventDefault(); if (!e.repeat) setCompare(true) } }
+    const ku = e => { if (e.code === 'Space') { if (!typing(e)) e.preventDefault(); setCompare(false) } }
     addEventListener('keydown', kd); addEventListener('keyup', ku)
     let raf
     const loop = () => {
@@ -70,7 +92,7 @@ export default function App() {
       if (exp.current) { fr.current++; trk.current?.requestFrame?.() } // push exactly the frames we draw to the recorder
     }
     loop()
-    return () => { cancelAnimationFrame(raf); removeEventListener('keydown', kd); removeEventListener('keyup', ku) }
+    return () => { cancelAnimationFrame(raf); removeEventListener('keydown', kd); removeEventListener('keyup', ku); c.removeEventListener('webglcontextlost', onLost); c.removeEventListener('webglcontextrestored', onRestored) }
   }, [])
 
   function faceVideo(v, S) {
@@ -78,7 +100,7 @@ export default function App() {
     if (!need || !vlmk.current) { lm.current = null; return }
     try {
       const f = vlmk.current.detectForVideo(v, performance.now()).faceLandmarks[0]
-      if (f) { lm.current = f; rend.current.setMask(buildMask(f, v.videoWidth, v.videoHeight)) }
+      if (f) { lm.current = f; setMaskC(buildMask(f, v.videoWidth, v.videoHeight)) }
     } catch { /* skip frame */ }
   }
 
@@ -91,78 +113,177 @@ export default function App() {
     const k = Math.min(1, 4096 / Math.max(im.width, im.height))
     const b = document.createElement('canvas'); b.width = Math.round(im.width * k); b.height = Math.round(im.height * k)
     b.getContext('2d', { willReadFrequently: true }).drawImage(im, 0, 0, b.width, b.height)
-    base.current = b; undo.current = []; lm.current = null; setHairOK(false)
-    rend.current.setImage(b); rend.current.setMask(null); rend.current.setHair(null); setMode('photo'); setHas(true); setVer(v => v + 1)
+    base.current = b; lm.current = null; setHairOK(false)
+    rend.current.setImage(b); freshEdit(); setMaskC(null); setHairC(null); setMode('photo'); setHas(true); setVer(v => v + 1)
     setStatus('Detecting face…')
     const L = await lmkP.current, face = L?.detect(b).faceLandmarks[0]
-    if (face) { lm.current = face; rend.current.setMask(buildMask(face, b.width, b.height)); setStatus('Face detected'); setVer(v => v + 1) }
+    if (face) { lm.current = face; setMaskC(buildMask(face, b.width, b.height)); setStatus('Face detected'); setVer(v => v + 1) }
     else if (L) setStatus('No face found: face tools off')
     segP.current ??= loadSegmenter().catch(() => null)
     const sg = await segP.current
-    if (sg) try { rend.current.setHair(hairMask(sg, b)); setHairOK(true); setVer(v => v + 1) } catch { /* no hair mask */ }
+    if (sg) try { setHairC(hairMask(sg, b)); setHairOK(true); setVer(v => v + 1) } catch { /* no hair mask */ }
   }
   async function loadVideo(f) {
     const v = vid.current; v.pause(); v.src = URL.createObjectURL(f); v.muted = muted
     await new Promise((res, rej) => { v.onloadeddata = res; v.onerror = () => rej(new Error('bad video')) })
     if (!isFinite(v.duration)) { v.currentTime = 1e101; await new Promise(r => (v.ontimeupdate = r)); v.ontimeupdate = null }
     v.currentTime = 0; lm.current = null; setHairOK(false)
-    rend.current.setImage(v); rend.current.setMask(null); rend.current.setHair(null)
+    rend.current.setImage(v); freshEdit(); setMaskC(null); setHairC(null)
     setVd(v.duration); setTrim([0, v.duration]); setVt(0); setMode('video'); setHas(true); setPlaying(false)
     setStatus('Video loaded'); vlmk.current ??= await loadLandmarker('VIDEO').catch(() => null)
   }
   const togglePlay = () => { const v = vid.current; if (v.paused) { if (v.currentTime >= trim[1]) v.currentTime = trim[0]; v.play(); setPlaying(true) } else { v.pause(); setPlaying(false) } }
 
+  const setMaskC = c => { maskC.current = c; rend.current.setMask(c) }
+  const setHairC = c => { hairC.current = c; rend.current.setHair(c) }
+  const applyView = v => { viewRef.current = v; setView(v) }
+  function freshEdit() { // new photo/video: empty liquify field, empty history, reset zoom
+    rend.current.liqInit(); const [w, h] = rend.current.liqSize(); field.current = zeroField(w, h)
+    hist.current = []; redo.current = []; setCanUndo([false, false]); applyView({ z: 1, x: 0, y: 0 })
+  }
+  // ---- zoom & pan (two fingers, wheel, or one finger when no brush is active) ----
+  function baseCenter(v) { const r = cv.current.getBoundingClientRect(); return [r.left + r.width / 2 - v.x, r.top + r.height / 2 - v.y, r.width / v.z, r.height / v.z] }
+  function clampView(z, x, y, W, H) { if (z < 1.02) return { z: 1, x: 0, y: 0 }; const mx = z * W / 2, my = z * H / 2; return { z, x: clampN(x, -mx, mx), y: clampN(y, -my, my) } }
+  function zoomAbout(px, py, v, z) {
+    const [cx, cy, W, H] = baseCenter(v), ux = (px - cx - v.x) / v.z, uy = (py - cy - v.y) / v.z
+    applyView(clampView(z, px - cx - z * ux, py - cy - z * uy, W, H))
+  }
+  function startGesture() {
+    const P = [...ptrs.current.values()], v = viewRef.current, [cx, cy, W, H] = baseCenter(v)
+    if (P.length >= 2) gest.current = { pinch: true, m0: [(P[0].x + P[1].x) / 2, (P[0].y + P[1].y) / 2], d0: Math.max(10, Math.hypot(P[0].x - P[1].x, P[0].y - P[1].y)), v, cx, cy, W, H }
+    else gest.current = { pinch: false, p0: [P[0].x, P[0].y], v, W, H }
+    hideRing()
+  }
+  function updateGesture() {
+    const g = gest.current, P = [...ptrs.current.values()]
+    if (g.pinch && P.length >= 2) {
+      const m = [(P[0].x + P[1].x) / 2, (P[0].y + P[1].y) / 2], z = clampN(g.v.z * Math.hypot(P[0].x - P[1].x, P[0].y - P[1].y) / g.d0, 1, 10)
+      const ux = (g.m0[0] - g.cx - g.v.x) / g.v.z, uy = (g.m0[1] - g.cy - g.v.y) / g.v.z
+      applyView(clampView(z, m[0] - g.cx - z * ux, m[1] - g.cy - z * uy, g.W, g.H))
+    } else if (!g.pinch && P.length === 1) applyView(clampView(g.v.z, g.v.x + P[0].x - g.p0[0], g.v.y + P[0].y - g.p0[1], g.W, g.H))
+  }
+  // ---- brushes ----
   const pt = e => { const r = cv.current.getBoundingClientRect(); return rend.current.mapPoint((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height) }
+  const srcW = () => (st.current.mode === 'video' ? vid.current.videoWidth : base.current.width)
+  const srcH = () => (st.current.mode === 'video' ? vid.current.videoHeight : base.current.height)
+  const tool = has ? (mode === 'photo' && tab === 'Skin' && healOn ? 'heal' : tab === 'Reshape' && liqOn ? 'liq' : null) : null
+  // brush size is relative to the on-screen photo, so zooming in gives finer control (like Hypic)
+  const rad = (t = tool) => Math.max(2, (t === 'liq' ? lsize : brush) * srcW() / 1000 / viewRef.current.z)
+  function hideRing() { if (ringEl.current) ringEl.current.style.display = 'none' }
+  function showRing(x, y, t = tool) { // x, y in screen pixels
+    const el = ringEl.current; if (!el || !t) return hideRing()
+    const m = mainEl.current.getBoundingClientRect(), c = cv.current.getBoundingClientRect(), rr = rad(t) * c.width / cv.current.width
+    Object.assign(el.style, { display: 'block', left: x - m.left - rr + 'px', top: y - m.top - rr + 'px', width: rr * 2 + 'px', height: rr * 2 + 'px' })
+  }
+  useEffect(() => { // preview the brush size in the middle of the photo while the slider moves
+    if (!has || !tool || drag.current) return
+    const c = cv.current.getBoundingClientRect(); showRing(c.left + c.width / 2, c.top + c.height / 2)
+    clearTimeout(ringT.current); ringT.current = setTimeout(() => !drag.current && hideRing(), 700)
+  }, [lsize, brush]) // eslint-disable-line react-hooks/exhaustive-deps
   function heal([x, y]) {
-    const b = base.current, r = Math.max(4, brush * b.width / 1000), sx = x + 2.5 * r < b.width ? x + 2.5 * r : x - 2.5 * r
+    const [dx, dy] = dispPx(field.current, x, y, srcW(), srcH()); x -= dx; y -= dy // aim at the pixel actually shown under the finger
+    const b = base.current, ctx = b.getContext('2d', { willReadFrequently: true }), r = rad('heal'), sx = x + 2.5 * r < b.width ? x + 2.5 * r : x - 2.5 * r
+    const x0 = Math.max(0, Math.floor(x - r)), y0 = Math.max(0, Math.floor(y - r)), w = Math.min(b.width, Math.ceil(x + r)) - x0, h = Math.min(b.height, Math.ceil(y + r)) - y0
+    if (w < 2 || h < 2) return
+    cur.current.before.push({ x: x0, y: y0, img: ctx.getImageData(x0, y0, w, h) }) // small undo patch, never a full-photo copy
     const t = document.createElement('canvas'); t.width = t.height = Math.ceil(2 * r)
     const g = t.getContext('2d'); g.drawImage(b, sx - r, y - r, 2 * r, 2 * r, 0, 0, t.width, t.height)
     const gr = g.createRadialGradient(r, r, r * .4, r, r, r); gr.addColorStop(0, '#000'); gr.addColorStop(1, 'rgba(0,0,0,0)')
     g.globalCompositeOperation = 'destination-in'; g.fillStyle = gr; g.fillRect(0, 0, t.width, t.height)
-    b.getContext('2d').drawImage(t, x - r, y - r); rend.current.setImage(b); setVer(v => v + 1)
+    ctx.drawImage(t, x - r, y - r); rend.current.patchImage(ctx.getImageData(x0, y0, w, h), x0, y0); dirty.current = true
   }
-  const tool = has && mode === 'photo' ? (tab === 'Skin' && healOn ? 'heal' : tab === 'Reshape' && liqOn ? 'liq' : null) : null
-  const rad = () => Math.max(4, (tool === 'liq' ? lsize : brush) * base.current.width / 1000)
-  function updateRing(e) {
-    if (!tool) return setRing(null)
-    const m = mainEl.current.getBoundingClientRect(), c = cv.current.getBoundingClientRect()
-    setRing({ x: e.clientX - m.left, y: e.clientY - m.top, r: rad() * c.width / cv.current.width })
-  }
-  function stroke(a, b) {
-    const r = rad(), n = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / (r * .25))), ctx = base.current.getContext('2d')
-    for (let i = 1; i <= n; i++) dab(ctx, liqMode, a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n, r, lstr, (b[0] - a[0]) / n, (b[1] - a[1]) / n)
-    rend.current.setImage(base.current); dirty.current = true
-  }
-  function down(e) {
-    if (!tool) return
-    const b = base.current, c = document.createElement('canvas'); c.width = b.width; c.height = b.height
-    c.getContext('2d').drawImage(b, 0, 0); undo.current.push(c); if (undo.current.length > 10) undo.current.shift()
-    cv.current.setPointerCapture(e.pointerId); drag.current = true; last.current = pt(e); updateRing(e)
-    if (tool === 'heal') heal(last.current)
-    else if (liqMode !== 'Push') hold.current = setInterval(() => drag.current && stroke(last.current, last.current), 40)
-  }
-  function move(e) {
-    updateRing(e)
-    if (!drag.current) return
-    const p = pt(e)
-    if (tool === 'heal') heal(p); else stroke(last.current, p)
-    last.current = p
-  }
-  function up() {
-    if (!drag.current) return
-    drag.current = false; clearInterval(hold.current)
-    if (tool === 'liq') redetect()
-  }
-  async function redetect() { // face landmarks / hair mask follow the pushed pixels
-    const b = base.current
-    if (lm.current) { const L = await lmkP.current, f = L?.detect(b).faceLandmarks[0]; if (f) { lm.current = f; rend.current.setMask(buildMask(f, b.width, b.height)) } }
-    if (hairOK) { const sg = await segP.current; if (sg) try { rend.current.setHair(hairMask(sg, b)) } catch { /* keep old mask */ } }
+  function restoreStroke(a, b) { // Restore paints the original back; dabs every 12% of the radius so swipes stay smooth
+    const r = rad('liq'), n = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / (r * .12)))
+    for (let i = 1; i <= n; i++) rend.current.liqDab(4, a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n, r, lstr * .25)
     dirty.current = true
   }
-  function undoHeal() {
-    const c = undo.current.pop(); if (!c) return
-    const g = base.current.getContext('2d'); g.clearRect(0, 0, c.width, c.height); g.drawImage(c, 0, 0)
-    rend.current.setImage(base.current); setVer(v => v + 1); redetect()
+  function holdTick(now) { // Bloat / Pucker / Twirl act continuously while held, at the same speed on every phone
+    if (!drag.current || cur.current?.t !== 'liq') return
+    const dt = Math.min(50, now - cur.current.tt); cur.current.tt = now
+    const id = MODE_ID[liqMode], k = lstr * (id === 3 ? .07 : .035) * dt / 16.7
+    if (k > 0) { rend.current.liqDab(id, last.current[0], last.current[1], rad('liq'), k); dirty.current = true }
+    tick.current = requestAnimationFrame(holdTick)
+  }
+  function beginStroke(e) {
+    rend.current.liqBox() // clear any stale region
+    cur.current = tool === 'heal' ? { t: 'heal', before: [] } : { t: 'liq', tt: performance.now() }
+    drag.current = true; last.current = pt(e); showRing(e.clientX, e.clientY)
+    if (tool === 'heal') return heal(last.current)
+    const id = MODE_ID[liqMode]
+    if (id === 0) rend.current.pushBegin(...last.current)
+    else if (id === 4) restoreStroke(last.current, last.current)
+    else tick.current = requestAnimationFrame(holdTick)
+  }
+  function pushHist(entry) { hist.current.push(entry); if (hist.current.length > 30) hist.current.shift(); redo.current = []; setCanUndo([true, false]) }
+  function endStroke() {
+    if (!drag.current) return
+    drag.current = false; cancelAnimationFrame(tick.current); rend.current.pushEnd()
+    const c = cur.current; cur.current = null
+    if (c.t === 'liq') {
+      const box = rend.current.liqBox(); if (!box) return
+      const before = cropSnap(field.current, box), after = rend.current.liqSnapshot(box)
+      pasteSnap(field.current, after); pushHist({ t: 'liq', before, after })
+    } else if (c.before.length) {
+      const ctx = base.current.getContext('2d', { willReadFrequently: true })
+      pushHist({ t: 'heal', before: c.before, after: c.before.map(q => ({ x: q.x, y: q.y, img: ctx.getImageData(q.x, q.y, q.img.width, q.img.height) })) })
+    }
+  }
+  function cancelStroke() { // second finger landed: this is a pinch, not a stroke, so undo what the first finger did
+    if (!drag.current) return
+    drag.current = false; cancelAnimationFrame(tick.current); rend.current.pushEnd()
+    const c = cur.current; cur.current = null
+    if (c.t === 'liq') { const box = rend.current.liqBox(); if (box) rend.current.liqRestore(cropSnap(field.current, box)) }
+    else applyPatches([...c.before].reverse())
+    dirty.current = true
+  }
+  function applyPatches(list) {
+    const ctx = base.current.getContext('2d', { willReadFrequently: true })
+    for (const q of list) { ctx.putImageData(q.img, q.x, q.y); rend.current.patchImage(q.img, q.x, q.y) }
+  }
+  function undoAct() {
+    if (drag.current) return
+    const e = hist.current.pop(); if (!e) return
+    if (e.t === 'liq') { rend.current.liqRestore(e.before); pasteSnap(field.current, e.before) } else applyPatches([...e.before].reverse())
+    redo.current.push(e); setCanUndo([hist.current.length > 0, true]); dirty.current = true
+  }
+  function redoAct() {
+    if (drag.current) return
+    const e = redo.current.pop(); if (!e) return
+    if (e.t === 'liq') { rend.current.liqRestore(e.after); pasteSnap(field.current, e.after) } else applyPatches(e.after)
+    hist.current.push(e); setCanUndo([true, redo.current.length > 0]); dirty.current = true
+  }
+  function resetLiq() {
+    if (drag.current) return
+    const [w, h] = rend.current.liqSize(), before = { r: [0, 0, w, h], b: field.current.b.slice() }, after = zeroField(w, h)
+    rend.current.liqRestore(after); field.current = zeroField(w, h); pushHist({ t: 'liq', before, after }); dirty.current = true
+  }
+  // ---- pointer routing: 1 finger = brush (or pan when no brush), 2 fingers = pinch zoom ----
+  function onDown(e) {
+    if (!has) return
+    try { cv.current.setPointerCapture(e.pointerId) } catch { /* synthetic or stale pointer */ }
+    ptrs.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
+    if (ptrs.current.size >= 2) { cancelStroke(); startGesture(); return }
+    if (tool) beginStroke(e); else if (viewRef.current.z > 1) startGesture()
+  }
+  function onMove(e) {
+    if (ptrs.current.has(e.pointerId)) ptrs.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
+    if (gest.current) return updateGesture()
+    if (tool && (drag.current || e.pointerType === 'mouse')) showRing(e.clientX, e.clientY)
+    if (!drag.current) return
+    const co = e.nativeEvent.getCoalescedEvents?.(), list = co && co.length ? co : [e.nativeEvent], id = MODE_ID[liqMode]
+    for (const ev of list) {
+      const p = pt(ev)
+      if (cur.current?.t === 'heal') heal(p)
+      else if (id === 0) { rend.current.pushTo(p[0], p[1], rad('liq'), lstr); dirty.current = true }
+      else if (id === 4) restoreStroke(last.current, p)
+      last.current = p
+    }
+  }
+  function onUp(e) {
+    ptrs.current.delete(e.pointerId)
+    if (gest.current) { if (ptrs.current.size === 0) gest.current = null; return }
+    endStroke()
+    if (e.pointerType !== 'mouse') hideRing()
   }
   async function deliver(blob, name) {
     const file = new File([blob], name, { type: blob.type })
@@ -214,18 +335,23 @@ export default function App() {
           <span className="font-semibold text-sm mr-auto bg-gradient-to-r from-lime-200 to-emerald-300 bg-clip-text text-transparent">Portrait Studio</span>
           {busy && <span className="rec text-xs text-red-400">● Recording</span>}
           {status && !busy && <span className="hidden sm:inline text-[11px] text-neutral-500">{status}</span>}
-          <label className="px-3 py-2 rounded-xl text-xs bg-white/5 hover:bg-white/10 cursor-pointer">Open photo / video<input type="file" accept="image/*,video/*" hidden onChange={e => load(e.target.files[0])} /></label>
+          <label className="px-3 py-2 rounded-xl text-xs bg-white/5 hover:bg-white/10 cursor-pointer">Open photo / video<input type="file" accept="image/*,video/*" hidden onChange={e => { load(e.target.files[0]); e.target.value = '' }} /></label>
           {has && mode === 'photo' && <><Btn on={() => save('image/png')}>PNG</Btn><Btn on={() => save('image/jpeg')} cls="!bg-lime-300 !text-black">Save</Btn></>}
           {has && mode === 'video' && <Btn on={exportClip} cls="!bg-lime-300 !text-black">Export video</Btn>}
         </header>
-        <main ref={mainEl} className="flex-1 min-h-0 relative bg-[radial-gradient(ellipse_at_center,#1c1c22,#0a0a0a)]">
+        <main ref={mainEl} className="flex-1 min-h-0 relative overflow-hidden bg-[radial-gradient(ellipse_at_center,#1c1c22,#0a0a0a)]">
           {!has && <label className="absolute inset-6 grid place-items-center rounded-3xl border-2 border-dashed border-white/10 text-center text-neutral-500 cursor-pointer text-sm anim-in">
             <div><div className="text-4xl mb-2">📷</div>Tap to open a photo or video<br /><span className="text-xs">or drop one here</span>
-              <input type="file" accept="image/*,video/*" hidden onChange={e => load(e.target.files[0])} /></div></label>}
-          <canvas ref={cv} onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onPointerLeave={() => !drag.current && setRing(null)}
+              <input type="file" accept="image/*,video/*" hidden onChange={e => { load(e.target.files[0]); e.target.value = '' }} /></div></label>}
+          <canvas ref={cv} onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp} onPointerLeave={e => e.pointerType === 'mouse' && !drag.current && hideRing()}
             className="absolute inset-3 m-auto max-w-[calc(100%-1.5rem)] max-h-[calc(100%-1.5rem)] rounded-lg shadow-2xl"
-            style={{ touchAction: 'none', cursor: tool ? 'crosshair' : 'default', visibility: has ? 'visible' : 'hidden' }} />
-          {ring && tool && <div className="pointer-events-none absolute rounded-full border border-lime-300/80" style={{ left: ring.x - ring.r, top: ring.y - ring.r, width: ring.r * 2, height: ring.r * 2 }} />}
+            style={{ touchAction: 'none', cursor: tool ? 'none' : view.z > 1 ? 'grab' : 'default', visibility: has ? 'visible' : 'hidden', transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})`, willChange: 'transform' }} />
+          <div ref={ringEl} data-testid="brush-ring" className="pointer-events-none absolute rounded-full border-2 border-white/90 shadow-[0_0_0_1px_rgba(0,0,0,.5)]" style={{ display: 'none' }} />
+          {has && tool === 'liq' && <div className="absolute bottom-4 left-4 flex gap-2 anim-in">
+            <button aria-label="Undo edit" disabled={!canUndo[0]} onClick={undoAct} className="w-11 h-11 rounded-full bg-black/60 backdrop-blur border border-white/10 disabled:opacity-30">↶</button>
+            <button aria-label="Redo edit" disabled={!canUndo[1]} onClick={redoAct} className="w-11 h-11 rounded-full bg-black/60 backdrop-blur border border-white/10 disabled:opacity-30">↷</button>
+          </div>}
+          {has && view.z > 1 && <button onClick={() => applyView({ z: 1, x: 0, y: 0 })} className="absolute top-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-full text-[11px] bg-black/60 backdrop-blur border border-white/10 anim-in">{view.z.toFixed(1)}× · Fit</button>}
           {has && <button aria-label="Hold to compare" onContextMenu={e => e.preventDefault()}
             onPointerDown={() => setCompare(true)} onPointerUp={() => setCompare(false)} onPointerLeave={() => setCompare(false)} onPointerCancel={() => setCompare(false)}
             className={`absolute bottom-4 right-4 w-12 h-12 rounded-full backdrop-blur text-lg border border-white/10 ${compare ? 'bg-lime-300 text-black ring' : 'bg-black/60'}`} style={{ touchAction: 'none' }}>◐</button>}
@@ -240,20 +366,28 @@ export default function App() {
       <aside className="h-[46dvh] md:h-full md:w-80 flex flex-col bg-neutral-900 border-t md:border-t-0 md:border-l border-white/5">
         <div key={tab} className="flex-1 overflow-y-auto p-4 anim-in">
           {tab === 'Reshape' && <>
-            <Slider l="Slim face / jaw" v={shape.slim} on={S('slim')} />
-            <Slider l="Eye enlarge" v={shape.eyes} on={S('eyes')} />
-            <Slider l="Nose slim" v={shape.nose} on={S('nose')} />
-            <Slider l="Lip plump" v={shape.lips} on={S('lips')} />
-            <Slider l="Smile lift" v={shape.smile} on={S('smile')} />
-            <Btn on={() => setShape(SHAPE_DEFAULT)}>Reset reshape</Btn>
-            {mode === 'photo' && <div className="border-t border-white/5 pt-4 mt-5">
-              <H>Liquify brush</H>
-              <div className="flex gap-2 mb-4 flex-wrap">{MODES.map(m => <Btn key={m} active={liqMode === m && liqOn} on={() => { setLiqMode(m); setLiqOn(true) }}>{m}</Btn>)}</div>
-              <Slider l="Brush size" v={lsize} min={10} max={200} def={60} on={setLsize} />
-              <Slider l="Strength" v={lstr} min={.1} max={1} def={.6} on={setLstr} />
-              <div className="flex gap-2 mb-3"><Btn active={liqOn} on={() => setLiqOn(o => !o)}>{liqOn ? 'Brush on' : 'Brush off'}</Btn><Btn on={undoHeal}>Undo stroke</Btn></div>
-              <p className="text-[11px] text-neutral-500">Drag on the photo to push pixels. Bloat, Pucker and Twirl act while you hold. Face tools re-align after each stroke.</p>
-            </div>}
+            <H>Liquify</H>
+            <div className="grid grid-cols-5 gap-1.5 mb-4">{MODES.map(m => (
+              <button key={m} aria-label={m} onClick={() => { setLiqMode(m); setLiqOn(true) }}
+                className={`py-2 rounded-xl flex flex-col items-center gap-0.5 text-[10px] ${liqMode === m && liqOn ? 'bg-lime-300 text-black font-medium' : 'bg-white/5 hover:bg-white/10 text-neutral-300'}`}>
+                <span className="text-base leading-none">{{ Push: '✋', Bloat: '⊕', Pucker: '⊖', Twirl: '↻', Restore: '⟲' }[m]}</span>{m}</button>))}
+            </div>
+            <Slider l="Brush size" v={lsize} min={10} max={200} step={1} def={60} on={setLsize} />
+            <Slider l="Strength" v={lstr} min={.1} max={1} def={.8} on={setLstr} />
+            <div className="flex gap-2 mb-2 flex-wrap">
+              <Btn active={liqOn} on={() => setLiqOn(o => !o)}>{liqOn ? 'Brush on' : 'Brush off'}</Btn>
+              <Btn on={undoAct}>Undo stroke</Btn><Btn on={redoAct}>Redo stroke</Btn><Btn on={resetLiq}>Reset liquify</Btn>
+            </div>
+            <p className="text-[11px] text-neutral-500 mb-5">Drag to push. Hold for Bloat, Pucker and Twirl. Paint with Restore to undo part of an edit. Pinch with two fingers to zoom in for detail, and the brush stays the same size on screen.</p>
+            <div className="border-t border-white/5 pt-4">
+              <H>Face</H>
+              <Slider l="Slim face / jaw" v={shape.slim} on={S('slim')} />
+              <Slider l="Eye enlarge" v={shape.eyes} on={S('eyes')} />
+              <Slider l="Nose slim" v={shape.nose} on={S('nose')} />
+              <Slider l="Lip plump" v={shape.lips} on={S('lips')} />
+              <Slider l="Smile lift" v={shape.smile} on={S('smile')} />
+              <Btn on={() => setShape(SHAPE_DEFAULT)}>Reset reshape</Btn>
+            </div>
           </>}
           {tab === 'Skin' && <>
             <Btn on={autoRetouch} cls="w-full mb-4 !text-black !bg-gradient-to-r from-lime-300 via-emerald-200 to-lime-300 shimmer">✨ Auto retouch</Btn>
@@ -261,9 +395,9 @@ export default function App() {
             <Slider l="Teeth whitening" v={adj.teeth} min={0} on={A('teeth')} />
             <Slider l="Eye brightening" v={adj.eyesBright} min={0} on={A('eyesBright')} />
             {mode === 'photo' && <div className="border-t border-white/5 pt-4 mt-1">
-              <div className="flex gap-2 mb-4"><Btn active={healOn} on={() => setHealOn(h => !h)}>Spot heal brush</Btn><Btn on={undoHeal}>Undo</Btn></div>
+              <div className="flex gap-2 mb-4"><Btn active={healOn} on={() => setHealOn(h => !h)}>Spot heal brush</Btn><Btn on={undoAct}>Undo</Btn><Btn on={redoAct}>Redo</Btn></div>
               <Slider l="Brush size" v={brush} min={5} max={60} def={20} on={setBrush} />
-              <p className="text-[11px] text-neutral-500">Paint over a blemish. Heal before reshaping. Double-tap any slider to reset it.</p>
+              <p className="text-[11px] text-neutral-500">Paint over a blemish. Pinch to zoom for small spots. Double-tap any slider to reset it.</p>
             </div>}
           </>}
           {tab === 'Hair' && <>
