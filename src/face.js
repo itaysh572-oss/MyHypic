@@ -12,16 +12,34 @@ export async function loadLandmarker(mode = 'IMAGE') {
 export async function loadSegmenter() {
   return ImageSegmenter.createFromOptions(await fileset(), { baseOptions: { modelAssetPath: HAIR_MODEL }, runningMode: 'IMAGE', outputCategoryMask: true, outputConfidenceMasks: false })
 }
-// class 1 of the multiclass selfie model = hair; returns a canvas whose red channel is the (feathered) hair mask
-export function hairMask(seg, src) {
-  const r = seg.segment(src), m = r.categoryMask, w = m.width, h = m.height, d = m.getAsUint8Array()
+// Detectors never see the full photo: a <=1024px copy is plenty (landmarks are normalised) and saves a lot of phone memory.
+let smallC = null
+export function small(src, max = 1024) {
+  const w = src.videoWidth || src.width, h = src.videoHeight || src.height, k = Math.min(1, max / Math.max(w, h))
+  smallC ??= document.createElement('canvas')
+  const W = Math.max(1, Math.round(w * k)), H = Math.max(1, Math.round(h * k))
+  if (smallC.width !== W || smallC.height !== H) { smallC.width = W; smallC.height = H }
+  smallC.getContext('2d').drawImage(src, 0, 0, W, H); return smallC
+}
+// box blur on a single-channel mask (Safari ignores canvas filters, so we feather by hand)
+function blur(a, w, h, r) {
+  const t = new Float32Array(a.length), o = new Float32Array(a.length)
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { let s = 0, n = 0; for (let k = -r; k <= r; k++) { const xx = x + k; if (xx >= 0 && xx < w) { s += a[y * w + xx]; n++ } } t[y * w + x] = s / n }
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { let s = 0, n = 0; for (let k = -r; k <= r; k++) { const yy = y + k; if (yy >= 0 && yy < h) { s += t[yy * w + x]; n++ } } o[y * w + x] = s / n }
+  return o
+}
+// Multiclass selfie model: 0 background, 1 hair, 2 body skin, 3 face skin, 4 clothes, 5 other.
+// Returns a small canvas: R = hair mask, G = person mask (everything except background), both feathered.
+export function segMasks(seg, src) {
+  const r = seg.segment(small(src, 512)), m = r.categoryMask, w = m.width, h = m.height, d = m.getAsUint8Array()
+  const hair = new Float32Array(w * h), person = new Float32Array(w * h)
+  for (let i = 0; i < d.length; i++) { hair[i] = d[i] === 1 ? 1 : 0; person[i] = d[i] === 0 ? 0 : 1 }
+  r.close?.()
+  const hb = blur(hair, w, h, 1), pb = blur(person, w, h, 2)
   const c = document.createElement('canvas'); c.width = w; c.height = h
   const g = c.getContext('2d'), im = g.createImageData(w, h)
-  for (let i = 0; i < d.length; i++) { im.data[i * 4] = d[i] === 1 ? 255 : 0; im.data[i * 4 + 3] = 255 }
-  g.putImageData(im, 0, 0)
-  const k = Math.min(1, 1024 / src.width), o = document.createElement('canvas'); o.width = Math.round(src.width * k); o.height = Math.round(src.height * k)
-  const og = o.getContext('2d'); og.filter = 'blur(2px)'; og.drawImage(c, 0, 0, o.width, o.height)
-  r.close?.(); return o
+  for (let i = 0; i < d.length; i++) { im.data[i * 4] = hb[i] * 255; im.data[i * 4 + 1] = Math.min(1, pb[i] * 1.6) * 255; im.data[i * 4 + 3] = 255 }
+  g.putImageData(im, 0, 0); return c
 }
 
 const OVAL = [10,338,297,332,284,251,389,356,454,323,361,288,397,365,379,378,400,377,152,148,176,149,150,136,172,58,132,93,234,127,162,21,54,103,67,109]
@@ -33,9 +51,9 @@ const LIPO = [61,146,91,181,84,17,314,405,321,375,291,409,270,269,267,0,37,39,40
 const LIPI = [78,95,88,178,87,14,317,402,318,324,308,415,310,311,312,13,82,81,80,191]
 
 // RGB mask: R = skin (face minus eyes/brows/lips), G = mouth interior (teeth), B = eyes
-export function buildMask(lm, W, H) {
+export function buildMask(lm, W, H, c = document.createElement('canvas')) { // pass a canvas to reuse it (video calls this many times a second)
   const k = Math.min(1, 1024 / W), mw = Math.round(W * k), mh = Math.round(H * k)
-  const c = document.createElement('canvas'); c.width = mw; c.height = mh
+  if (c.width !== mw || c.height !== mh) { c.width = mw; c.height = mh }
   const g = c.getContext('2d')
   g.fillStyle = '#000'; g.fillRect(0, 0, mw, mh)
   const path = ids => { g.beginPath(); ids.forEach((i, n) => { const x = lm[i].x * mw, y = lm[i].y * mh; n ? g.lineTo(x, y) : g.moveTo(x, y) }); g.closePath() }

@@ -9,8 +9,8 @@ vec2 dispAt(sampler2D T,vec2 uv,vec2 sz){vec2 p=uv*sz-.5;vec2 i=floor(p),f=p-i;
   return mix(mix(a,b,f.x),mix(c,d,f.x),f.y);}`
 const FS = `precision highp float;
 varying vec2 vUv;
-uniform sampler2D uTex,uMask,uHair;
-uniform vec3 uHairCol;uniform float uHairAmt,uT,uMotAmt;uniform int uMot;
+uniform sampler2D uTex,uMask,uHair,uOrig;uniform float uHasOrig;
+uniform vec3 uHairCol;uniform float uHairAmt,uT,uMotAmt,uProtect;uniform int uMot;
 uniform sampler2D uDisp;uniform vec2 uDispSz;uniform float uLiq;
 uniform vec2 uCrop,uSrc;
 uniform float uRot,uAspect,uCompare;
@@ -24,13 +24,14 @@ void main(){
   float c=cos(uRot),sn=sin(uRot);
   q=vec2(c*q.x-sn*q.y,sn*q.x+c*q.y);
   vec2 s=.5+q/uSrc;
-  if(uCompare>.5){gl_FragColor=vec4(texture2D(uTex,s).rgb,1.);return;}
+  if(uCompare>.5){gl_FragColor=vec4(uHasOrig>.5?texture2D(uOrig,s).rgb:texture2D(uTex,s).rgb,1.);return;} // compare = the untouched original
   vec2 c0=vec2(.5);
   if(uMot==1)s=c0+(s-c0)/(1.+uMotAmt*.3*uT);
   else if(uMot==2)s=c0+(s-c0)/(1.+uMotAmt*.3*(1.-uT));
   else if(uMot==3)s=c0+(s-c0)/(1.+uMotAmt*.2)+vec2((uT-.5)*.15*uMotAmt,0.);
   else if(uMot==4)s=c0+(s-c0)/(1.+.05*uMotAmt)+vec2(sin(uT*180.),cos(uT*140.))*.006*uMotAmt;
   else if(uMot==5)s=c0+(s-c0)/(1.+uMotAmt*.06*(1.+sin(uT*25.13)));
+  vec2 s0=s; // protect background: warps only move the person (mask G channel), the background stays straight
   if(uLiq>.5)s-=dispAt(uDisp,s,uDispSz); // liquify sits on top of reshape, so both stay aligned
   // mesh warp: each op = radial falloff, translate (uOpD) + scale (uOpA.w)
   for(int i=0;i<24;i++){
@@ -39,6 +40,7 @@ void main(){
     float f=1.-smoothstep(0.,uOpA[i].z,length(d));
     s-=uOpD[i]*f+(s-uOpA[i].xy)*uOpA[i].w*f;
   }
+  if(uProtect>.5)s=mix(s0,s,texture2D(uHair,s0).g);
   vec3 col=texture2D(uTex,s).rgb;
   if(uMot==6){vec2 go=vec2(sin(uT*90.)*.012*uMotAmt*step(.75,fract(uT*9.)),0.);col.r=texture2D(uTex,s+go).r;col.b=texture2D(uTex,s-go).b;}
   vec3 m=texture2D(uMask,s).rgb; // r=skin, g=teeth, b=eyes
@@ -79,7 +81,8 @@ void main(){
 const UMAP = { exposure:'uExp', contrast:'uCon', highlights:'uHi', shadows:'uSh', warmth:'uWarm', tint:'uTint', vibrance:'uVib', grain:'uGrain', sharpen:'uSharp', vignette:'uVig', fade:'uFade', saturation:'uSat', smooth:'uSmooth', teeth:'uTeeth', eyesBright:'uEyes' }
 
 export function createRenderer(canvas) {
-  const gl = canvas.getContext('webgl', { preserveDrawingBuffer: true })
+  const gl = canvas.getContext('webgl', { preserveDrawingBuffer: true, antialias: false, powerPreference: 'default' })
+  if (!gl) throw new Error('WebGL is not available')
   const mk = (t, s) => { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(o)); return o }
   const pr = gl.createProgram()
   gl.attachShader(pr, mk(gl.VERTEX_SHADER, VS)); gl.attachShader(pr, mk(gl.FRAGMENT_SHADER, FS))
@@ -113,7 +116,8 @@ void main(){
   let dsz = [2, 2], liqUsed = false, box = null, seg = null
   const attr = prog => { const l = gl.getAttribLocation(prog, 'p'); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, 2, gl.FLOAT, false, 0, 0) }
   const clearDisp = () => { for (let i = 0; i < 2; i++) { gl.bindFramebuffer(gl.FRAMEBUFFER, fbo[i]); gl.clearColor(128 / 255, 0, 128 / 255, 0); gl.clear(gl.COLOR_BUFFER_BIT) } gl.bindFramebuffer(gl.FRAMEBUFFER, null) }
-  const texs = [gl.createTexture(), gl.createTexture(), gl.createTexture()]
+  const texs = [gl.createTexture(), gl.createTexture(), gl.createTexture(), null, gl.createTexture()] // 0 photo, 1 face mask, 2 hair/person, 3 = liquify (own textures), 4 original for compare
+  let hasOrig = false
   const upload = (unit, src) => {
     gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, texs[unit])
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true)
@@ -123,7 +127,7 @@ void main(){
   const blank = document.createElement('canvas'); blank.width = blank.height = 1
   blank.getContext('2d').fillRect(0, 0, 1, 1)
   upload(1, blank); upload(2, blank)
-  gl.uniform1i(U('uTex'), 0); gl.uniform1i(U('uMask'), 1); gl.uniform1i(U('uHair'), 2)
+  gl.uniform1i(U('uTex'), 0); gl.uniform1i(U('uMask'), 1); gl.uniform1i(U('uHair'), 2); gl.uniform1i(U('uOrig'), 4); upload(4, blank)
   let src = { w: 1, h: 1 }, last = null
 
   const api = {
@@ -201,6 +205,7 @@ void main(){
     },
     lost: () => gl.isContextLost(),
     setHair(c) { upload(2, c || blank) },
+    setOriginal(c) { if (c) upload(4, c); else upload(4, blank); hasOrig = !!c },
     setMask(c) { upload(1, c || blank) },
     draw(o) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.useProgram(pr); attr(pr)
@@ -224,7 +229,7 @@ void main(){
       gl.uniform4fv(U('uOpA'), o.ops.A); gl.uniform2fv(U('uOpD'), o.ops.D)
       for (const key in UMAP) gl.uniform1f(U(UMAP[key]), o.adj[key] || 0)
       const hr = o.hair || { col: [0, 0, 0], amt: 0 }, mo = o.mot || { id: 0, amt: 0, t: 0 }
-      gl.uniform3fv(U('uHairCol'), hr.col); gl.uniform1f(U('uHairAmt'), hr.amt)
+      gl.uniform3fv(U('uHairCol'), hr.col); gl.uniform1f(U('uHairAmt'), hr.amt); gl.uniform1f(U('uProtect'), o.protect ? 1 : 0); gl.uniform1f(U('uHasOrig'), hasOrig ? 1 : 0)
       gl.uniform1i(U('uMot'), mo.id); gl.uniform1f(U('uMotAmt'), mo.amt); gl.uniform1f(U('uT'), mo.t)
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
     },
@@ -236,6 +241,8 @@ void main(){
       return [sw / 2 + x, sh - (sh / 2 + y)]
     },
   }
+  api.maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE)
+  api.dispose = () => gl.getExtension('WEBGL_lose_context')?.loseContext() // free GPU memory of throwaway renderers
   api.liqInit() // give the field storage up front so nothing ever samples an empty texture
   return api
 }

@@ -1,84 +1,132 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createRenderer, zeroField, cropSnap, pasteSnap, dispPx } from './gl'
-import { loadLandmarker, loadSegmenter, hairMask, buildMask, buildOps, NO_OPS } from './face'
+import { loadLandmarker, loadSegmenter, segMasks, buildMask, buildOps, small, NO_OPS } from './face'
 import { COLOR_DEFAULT, PORTRAIT_DEFAULT, SHAPE_DEFAULT } from './presets'
-import { LOOKS, COLOR_KEYS, applyLooks, compilePrompt } from './studio'
+import { LOOKS, COLOR_KEYS, applyLooks } from './studio'
+import { Icon } from './icons'
 
-const MODES = ['Push', 'Bloat', 'Pucker', 'Twirl', 'Restore'], MODE_ID = { Push: 0, Bloat: 1, Pucker: 2, Twirl: 3, Restore: 4 }
+// ---------- constants ----------
+const PHONE = typeof matchMedia !== 'undefined' && matchMedia('(pointer:coarse)').matches
+const MAX_SIDE = PHONE ? 2048 : 4096          // phones: keep the working photo small enough that Safari never runs out of memory
+const VIDEO_SIDE = PHONE ? 1280 : 1920
+const HIST_CAP = 80
+const MODE_ID = { push: 0, bloat: 1, pucker: 2, twirl: 3, restore: 4 }
 const clampN = (v, lo, hi) => Math.min(hi, Math.max(lo, v))
-const RATIOS = { Original: 0, '1:1': 1, '4:5': 0.8, '9:16': 9 / 16 }
-const TABS = [['Reshape', '🙂'], ['Skin', '✨'], ['Hair', '💇'], ['Color', '🎨'], ['Motion', '🎬'], ['Crop', '✂️']]
-const MOTIONS = [['None', 0], ['Zoom in', 1], ['Zoom out', 2], ['Pan', 3], ['Shake', 4], ['Pulse', 5], ['Glitch', 6]]
-const HAIR = ['#1a1a1a', '#4b2e1e', '#8b5a2b', '#d4a76a', '#f2e1b3', '#b3261e', '#e8559a', '#7b4dff', '#2e7bff', '#25c9a5']
+const RATIOS = { original: 0, '1:1': 1, '4:5': 0.8, '3:4': 0.75, '9:16': 9 / 16, '16:9': 16 / 9 }
+const HAIR = [['Black', '#1a1a1a'], ['Brown', '#4b2e1e'], ['Chestnut', '#8b5a2b'], ['Honey', '#d4a76a'], ['Platinum', '#f2e1b3'], ['Red', '#b3261e'], ['Pink', '#e8559a'], ['Violet', '#7b4dff'], ['Blue', '#2e7bff'], ['Mint', '#25c9a5']]
+const MOTIONS = [['none', 'None', 0], ['zoomin', 'Zoom in', 1], ['zoomout', 'Zoom out', 2], ['pan', 'Pan', 3], ['shake', 'Shake', 4], ['pulse', 'Pulse', 5], ['glitch', 'Glitch', 6]]
+const ADJUST = [['exposure', 'Brightness', 'sun'], ['contrast', 'Contrast', 'contrast'], ['saturation', 'Saturation', 'drop'], ['vibrance', 'Vibrance', 'vibrance'], ['warmth', 'Warmth', 'temp'], ['tint', 'Tint', 'tint'], ['highlights', 'Highlights', 'highlights'], ['shadows', 'Shadows', 'shadows'], ['fade', 'Fade', 'fade'], ['sharpen', 'Sharpen', 'sharpen'], ['vignette', 'Vignette', 'vignette'], ['grain', 'Grain', 'grain']]
+const UNIPOLAR = new Set(['fade', 'sharpen', 'vignette', 'grain', 'smooth', 'teeth', 'eyesBright'])
+const RETOUCH = [['auto', 'Auto', 'auto'], ['smooth', 'Smooth', 'smooth'], ['heal', 'Blemish', 'heal'], ['teeth', 'Teeth', 'teeth'], ['eyesBright', 'Bright eyes', 'eyes']]
+const LIQUIFY = [['push', 'Push', 'push'], ['bloat', 'Bloat', 'bloat'], ['pucker', 'Pucker', 'pucker'], ['twirl', 'Twirl', 'twirl'], ['restore', 'Restore', 'restore']]
+const FACE = [['slim', 'Slim face', 'slim'], ['eyes', 'Eyes', 'eyes'], ['nose', 'Nose', 'nose'], ['lips', 'Lips', 'lips'], ['smile', 'Smile', 'smile']]
+const CATS = [['filters', 'Filters', 'filters'], ['adjust', 'Adjust', 'adjust'], ['retouch', 'Retouch', 'retouch'], ['reshape', 'Reshape', 'reshape'], ['hair', 'Hair', 'hair'], ['crop', 'Crop', 'crop'], ['motion', 'Motion', 'motion'], ['video', 'Video', 'video']]
+const DEFAULT_ITEM = { filters: null, adjust: 'exposure', retouch: 'smooth', reshape: 'push', hair: null, crop: 'original', motion: 'none', video: 'trimStart' }
 const rgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) / 255)
 const fmt = t => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`
+const ZERO = Object.fromEntries(COLOR_KEYS.map(k => [k, 0]))
+const PARAMS0 = { adj: { ...COLOR_DEFAULT, ...PORTRAIT_DEFAULT }, shape: SHAPE_DEFAULT, ratio: 'original', rot: 0, hairHex: '#7b4dff', hairAmt: 0, look: null, lookAmt: 1, mot: 0, motAmt: 1, protect: true }
 
-const Slider = ({ l, v, on, min = -1, max = 1, def = 0, step = .01 }) => (
-  <label className="block text-xs mb-4" onDoubleClick={() => on(def)}>
-    <div className="flex justify-between mb-1"><span className="text-neutral-300">{l}</span><span className={v !== def ? 'text-lime-300' : 'text-neutral-600'}>{(+v).toFixed(2)}</span></div>
-    <input type="range" className="w-full h-6 accent-lime-300" min={min} max={max} step={step} value={v} onChange={e => on(+e.target.value)} />
-  </label>
+// ---------- small UI pieces ----------
+function HSlider({ label, value, min, max, step = .01, onChange, onCommit, show = v => Math.round(v * 100), bipolar, caption }) {
+  const [active, setActive] = useState(false)
+  const t = (value - min) / (max - min), z = bipolar ? (0 - min) / (max - min) : 0
+  const a = Math.min(t, z) * 100 + '%', b = Math.max(t, z) * 100 + '%'
+  const end = () => { setActive(false); onCommit?.() }
+  return (
+    <div className="relative flex items-center gap-3 h-11">
+      {caption && <span className="w-14 text-[12px] text-[#8e8e93]">{caption}</span>}
+      <div className="relative flex-1">
+        {active && <div className="absolute -top-7 px-2 py-0.5 rounded-md bg-white text-black text-[11px] font-semibold tabular-nums -translate-x-1/2 pointer-events-none fade-in" style={{ left: `calc(${t * 100}% + ${10 - t * 20}px)` }}>{show(value)}</div>}
+        {bipolar && <div className="absolute left-1/2 top-1/2 w-px h-2 -translate-y-1/2 bg-[#636366] pointer-events-none" />}
+        <input aria-label={label} type="range" className="hs" min={min} max={max} step={step} value={value} style={{ '--a': a, '--b': b }}
+          onChange={e => onChange(+e.target.value)} onPointerDown={() => setActive(true)} onPointerUp={end} onPointerCancel={end} onKeyUp={() => onCommit?.()} onBlur={() => setActive(false)} />
+      </div>
+      <span className="w-9 text-right text-[12px] tabular-nums text-[#8e8e93]">{show(value)}</span>
+    </div>
+  )
+}
+const Tile = ({ id, label, icon, active, dot, onClick, children, disabled }) => (
+  <button aria-label={label} aria-pressed={!!active} disabled={disabled} onClick={onClick} data-item={id}
+    className={`press shrink-0 w-[64px] flex flex-col items-center gap-1.5 ${disabled ? 'opacity-30' : ''}`}>
+    <span className={`relative w-12 h-12 rounded-full grid place-items-center ${active ? 'bg-white text-black' : 'bg-[#1c1c1e] text-white'}`}>
+      {children || <Icon name={icon} />}
+      {dot && !active && <span className="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full bg-white" />}
+    </span>
+    <span className={`text-[11px] leading-tight text-center ${active ? 'text-white' : 'text-[#8e8e93]'}`}>{label}</span>
+  </button>
 )
-const Btn = ({ on, children, active, cls = '', ...r }) => (
-  <button onClick={on} {...r} className={`px-3 py-2 rounded-xl text-xs ${active ? 'bg-lime-300 text-black font-medium' : 'bg-white/5 hover:bg-white/10'} ${cls}`}>{children}</button>
+const IconBtn = ({ icon, label, onClick, disabled, cls = '' }) => (
+  <button aria-label={label} title={label} disabled={disabled} onClick={onClick} className={`press w-10 h-10 grid place-items-center rounded-full disabled:opacity-25 ${cls}`}><Icon name={icon} /></button>
 )
-const H = ({ children }) => <div className="text-[11px] uppercase tracking-wider text-neutral-500 mb-3 mt-1">{children}</div>
 
 export default function App() {
-  const cv = useRef(), rend = useRef(), base = useRef(), lm = useRef(), drag = useRef(false)
-  const vid = useRef(null), vlmk = useRef(null), lmkP = useRef(), segP = useRef(), dirty = useRef(true), exp = useRef(null), t0 = useRef(0), n = useRef(0), trk = useRef(null), fr = useRef(0), mainEl = useRef(), last = useRef(), st = useRef({})
-  const ringEl = useRef(), hist = useRef([]), redo = useRef([]), cur = useRef(null), tick = useRef(0), ptrs = useRef(new Map()), gest = useRef(null), viewRef = useRef({ z: 1, x: 0, y: 0 }), maskC = useRef(null), hairC = useRef(null), field = useRef(null), ringT = useRef(0)
-  const [tab, setTab] = useState('Color'), [mode, setMode] = useState('photo')
-  const [adj, setAdj] = useState({ ...COLOR_DEFAULT, ...PORTRAIT_DEFAULT }), [shape, setShape] = useState(SHAPE_DEFAULT)
-  const [ratio, setRatio] = useState('Original'), [rot, setRot] = useState(0), [compare, setCompare] = useState(false)
-  const [healOn, setHealOn] = useState(false), [brush, setBrush] = useState(20), [stack, setStack] = useState([]), [lookAmt, setLookAmt] = useState(1), [lock, setLock] = useState(.7), [note, setNote] = useState('')
-  const [liqOn, setLiqOn] = useState(true), [liqMode, setLiqMode] = useState('Push'), [lsize, setLsize] = useState(60), [lstr, setLstr] = useState(.8), [view, setView] = useState({ z: 1, x: 0, y: 0 }), [canUndo, setCanUndo] = useState([false, false])
-  const [hairHex, setHairHex] = useState('#7b4dff'), [hairAmt, setHairAmt] = useState(0), [hairOK, setHairOK] = useState(false)
-  const [mot, setMot] = useState(0), [motAmt, setMotAmt] = useState(1), [animate, setAnimate] = useState(false), [dur, setDur] = useState(3)
+  // ---------- refs ----------
+  const cv = useRef(), rend = useRef(), base = useRef(), lm = useRef(), drag = useRef(false), fileIn = useRef()
+  const vid = useRef(null), vsrc = useRef(null), vlmk = useRef(null), lmkP = useRef(), segP = useRef(), dirty = useRef(true), exp = useRef(null), t0 = useRef(0), n = useRef(0), trk = useRef(null), fr = useRef(0), mainEl = useRef(), last = useRef(), st = useRef({})
+  const ringEl = useRef(), hist = useRef([]), redo = useRef([]), cur = useRef(null), tick = useRef(0), ptrs = useRef(new Map()), gest = useRef(null), viewRef = useRef({ z: 1, x: 0, y: 0 }), maskC = useRef(null), segC = useRef(null), field = useRef(null), ringT = useRef(0)
+  const vmaskC = useRef(null), healC = useRef(null), seq = useRef(0), session = useRef(null), committed = useRef(PARAMS0), pRef = useRef(PARAMS0), pendingCommit = useRef(false), loadId = useRef(0)
+  // ---------- state ----------
+  const [p, setP] = useState(PARAMS0)
+  const [cat, setCat] = useState(null), [item, setItem] = useState(null), [mode, setMode] = useState('photo')
+  const [compare, setCompare] = useState(false), [view, setView] = useState({ z: 1, x: 0, y: 0 }), [canUndo, setCanUndo] = useState([false, false])
+  const [brush, setBrush] = useState(20), [lsize, setLsize] = useState(60), [lstr, setLstr] = useState(.8)
+  const [segOK, setSegOK] = useState(false), [faceOK, setFaceOK] = useState(false), [thumbs, setThumbs] = useState({})
+  const [animate, setAnimate] = useState(false), [dur, setDur] = useState(3)
   const [trim, setTrim] = useState([0, 1]), [speed, setSpeed] = useState(1), [muted, setMuted] = useState(false), [vt, setVt] = useState(0), [vd, setVd] = useState(0), [playing, setPlaying] = useState(false)
-  const [status, setStatus] = useState(''), [ver, setVer] = useState(0), [has, setHas] = useState(false), [busy, setBusy] = useState(false)
+  const [toast, setToast] = useState(''), [has, setHas] = useState(false), [busy, setBusy] = useState(false), [sheet, setSheet] = useState(false), [restoring, setRestoring] = useState(false)
+  pRef.current = p
 
-  const colors = Object.fromEntries(COLOR_KEYS.map(k => [k, adj[k]]))
-  const eff = { ...adj, ...applyLooks(colors, stack.map(id => ({ id, weight: 1 })), lookAmt) }
-  const compiled = compilePrompt({ looks: stack.map(id => ({ id, weight: 1 })), strength: lookAmt, identityLock: lock, note, aspect: ratio === 'Original' ? 'original' : ratio })
-  st.current = { adj: eff, shape, ratio, rot, compare, hair: { col: rgb(hairHex), amt: hairOK || mode === 'video' ? hairAmt : 0 }, mot, motAmt, animate, trim, mode, has, dur }
-  useEffect(() => { dirty.current = true }, [adj, stack, lookAmt, shape, ratio, rot, compare, ver, has, hairHex, hairAmt, mot, motAmt, mode])
+  const eff = { ...p.adj, ...applyLooks(Object.fromEntries(COLOR_KEYS.map(k => [k, p.adj[k]])), p.look ? [{ id: p.look, weight: 1 }] : [], p.lookAmt) }
+  const protectOn = p.protect && segOK && mode === 'photo'
+  st.current = { adj: eff, shape: p.shape, ratio: p.ratio, rot: p.rot, compare, hair: { col: rgb(p.hairHex), amt: segOK ? p.hairAmt : 0 }, mot: p.mot, motAmt: p.motAmt, animate, trim, mode, has, dur, protect: protectOn }
+  useEffect(() => { dirty.current = true }, [p, compare, has, mode, segOK, faceOK])
   useEffect(() => { if (vid.current) { vid.current.playbackRate = speed; vid.current.muted = muted } }, [speed, muted])
+  useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(''), 2600); return () => clearTimeout(t) }, [toast])
+  // param edits are committed to history after the render that applied them
+  useLayoutEffect(() => { if (pendingCommit.current) { pendingCommit.current = false; commit() } })
 
+  // ---------- setup: renderer, render loop, keyboard, context loss ----------
   useEffect(() => {
-    vid.current = document.createElement('video'); vid.current.playsInline = true
-    try { rend.current = createRenderer(cv.current) } catch (e) { setStatus('This device could not start the graphics engine: ' + e.message); return }
+    vid.current = document.createElement('video'); vid.current.playsInline = true; vid.current.setAttribute('playsinline', '')
+    try { rend.current = createRenderer(cv.current) } catch (e) { setToast('This device could not start the graphics engine: ' + e.message); return }
     const c = cv.current
-    const onLost = e => e.preventDefault() // lets the browser give the GPU context back
-    const onRestored = () => { // phones can drop the GPU context under memory pressure: rebuild everything instead of crashing
+    const onLost = e => { e.preventDefault(); setRestoring(true) } // lets the browser give the GPU back
+    const onRestored = () => { // phones can drop the GPU under memory pressure: rebuild everything instead of crashing
       rend.current = createRenderer(c)
       if (st.current.has) {
-        rend.current.setImage(st.current.mode === 'video' ? vid.current : base.current); rend.current.liqInit()
+        rend.current.setImage(st.current.mode === 'video' ? (vsrc.current || vid.current) : base.current); if (st.current.mode !== 'video') rend.current.setOriginal(base.current); rend.current.liqInit()
         if (field.current) rend.current.liqRestore(field.current)
-        rend.current.setMask(maskC.current); rend.current.setHair(hairC.current)
+        rend.current.setMask(maskC.current); rend.current.setHair(segC.current)
       }
-      dirty.current = true
+      setRestoring(false); dirty.current = true
     }
     c.addEventListener('webglcontextlost', onLost); c.addEventListener('webglcontextrestored', onRestored)
-    const onWheel = e => { // trackpad pinch / ctrl+wheel / wheel zoom on desktop
+    const onWheel = e => {
       if (!st.current.has) return
       e.preventDefault(); const v = viewRef.current, z = clampN(v.z * Math.exp(-e.deltaY * .0015), 1, 10)
       zoomAbout(e.clientX, e.clientY, v, z)
     }
     mainEl.current.addEventListener('wheel', onWheel, { passive: false })
-    lmkP.current = loadLandmarker().catch(e => { setStatus('Face model failed: ' + e.message); return null })
-    const typing = e => /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)
-    // Space = hold to compare. preventDefault on BOTH keydown and keyup, or a focused button (e.g. "Reset liquify") would also get clicked
-    const kd = e => { if (e.code === 'Space' && !typing(e)) { e.preventDefault(); if (!e.repeat) setCompare(true) } }
+    lmkP.current = loadLandmarker().catch(() => null)
+    const typing = e => /INPUT|TEXTAREA|SELECT/.test(e.target.tagName) && e.target.type !== 'range'
+    // Space = hold to compare (preventDefault on both keys, or a focused button would also get clicked); Ctrl/Cmd+Z = undo
+    const kd = e => {
+      if (e.code === 'Space' && !typing(e)) { e.preventDefault(); if (!e.repeat) setCompare(true) }
+      if ((e.metaKey || e.ctrlKey) && e.code === 'KeyZ' && !typing(e)) { e.preventDefault(); e.shiftKey ? redoAct() : undoAct() }
+    }
     const ku = e => { if (e.code === 'Space') { if (!typing(e)) e.preventDefault(); setCompare(false) } }
     addEventListener('keydown', kd); addEventListener('keyup', ku)
     let raf
     const loop = () => {
       raf = requestAnimationFrame(loop)
-      const S = st.current; if (!S.has) return
+      const S = st.current; if (!S.has || !rend.current || rend.current.lost()) return
       const v = vid.current; let t = 0
       if (S.mode === 'video') {
-        if (v.readyState >= 2) rend.current.update(v)
+        if (v.readyState >= 2) {
+          if (vsrc.current) { vsrc.current.getContext('2d').drawImage(v, 0, 0, vsrc.current.width, vsrc.current.height); rend.current.update(vsrc.current) }
+          else rend.current.update(v)
+        }
         if (v.currentTime >= S.trim[1] && !v.paused && !exp.current) { v.currentTime = S.trim[0] }
         t = (v.currentTime - S.trim[0]) / Math.max(.01, S.trim[1] - S.trim[0])
         if (n.current++ % 4 === 0) faceVideo(v, S)
@@ -86,62 +134,149 @@ export default function App() {
       } else if (S.animate || exp.current === 'photo') t = ((performance.now() - t0.current) / (S.dur * 1000)) % 1
       else if (!dirty.current) return
       dirty.current = false
-      const w = S.mode === 'video' ? v.videoWidth / v.videoHeight : base.current.width / base.current.height
-      const ops = lm.current ? buildOps(lm.current, w, S.shape) : NO_OPS
-      rend.current.draw({ adj: S.adj, ops, aspect: RATIOS[S.ratio], rot: S.rot, compare: S.compare, hair: S.hair, mot: { id: S.mot, amt: S.motAmt, t } })
-      if (exp.current) { fr.current++; trk.current?.requestFrame?.() } // push exactly the frames we draw to the recorder
+      const [w, h] = srcWH()
+      const ops = lm.current ? buildOps(lm.current, w / h, S.shape) : NO_OPS
+      rend.current.draw({ adj: S.adj, ops, aspect: RATIOS[S.ratio], rot: S.rot, compare: S.compare, hair: S.hair, protect: S.protect, mot: { id: S.mot, amt: S.motAmt, t } })
+      if (exp.current) { fr.current++; trk.current?.requestFrame?.() }
     }
     loop()
     return () => { cancelAnimationFrame(raf); removeEventListener('keydown', kd); removeEventListener('keyup', ku); c.removeEventListener('webglcontextlost', onLost); c.removeEventListener('webglcontextrestored', onRestored) }
-  }, [])
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   function faceVideo(v, S) {
     const need = Object.values(S.shape).some(x => x) || S.adj.smooth || S.adj.teeth || S.adj.eyesBright
     if (!need || !vlmk.current) { lm.current = null; return }
     try {
-      const f = vlmk.current.detectForVideo(v, performance.now()).faceLandmarks[0]
-      if (f) { lm.current = f; setMaskC(buildMask(f, v.videoWidth, v.videoHeight)) }
-    } catch { /* skip frame */ }
+      const f = vlmk.current.detectForVideo(small(v, 512), performance.now()).faceLandmarks[0]
+      if (f) { lm.current = f; vmaskC.current = buildMask(f, v.videoWidth, v.videoHeight, vmaskC.current || undefined); setMaskC(vmaskC.current) }
+    } catch { /* skip this frame */ }
   }
+  const srcWH = () => st.current.mode === 'video'
+    ? (vsrc.current ? [vsrc.current.width, vsrc.current.height] : [vid.current.videoWidth, vid.current.videoHeight])
+    : [base.current.width, base.current.height]
 
+  // ---------- loading ----------
   async function load(f) {
     if (!f) return
-    if (f.type.startsWith('video/')) return loadVideo(f)
-    if (!f.type.startsWith('image/')) return
-    vid.current.pause(); setPlaying(false)
-    const im = new Image(); im.src = URL.createObjectURL(f); await im.decode()
-    const k = Math.min(1, 4096 / Math.max(im.width, im.height))
-    const b = document.createElement('canvas'); b.width = Math.round(im.width * k); b.height = Math.round(im.height * k)
-    b.getContext('2d', { willReadFrequently: true }).drawImage(im, 0, 0, b.width, b.height)
-    base.current = b; lm.current = null; setHairOK(false)
-    rend.current.setImage(b); freshEdit(); setMaskC(null); setHairC(null); setMode('photo'); setHas(true); setVer(v => v + 1)
-    setStatus('Detecting face…')
-    const L = await lmkP.current, face = L?.detect(b).faceLandmarks[0]
-    if (face) { lm.current = face; setMaskC(buildMask(face, b.width, b.height)); setStatus('Face detected'); setVer(v => v + 1) }
-    else if (L) setStatus('No face found: face tools off')
+    try {
+      if (f.type.startsWith('video/') || /\.(mp4|mov|webm|m4v)$/i.test(f.name)) return await loadVideo(f)
+      await loadPhoto(f)
+    } catch (e) { setToast('Could not open this file: ' + (e.message || e)) }
+  }
+  async function loadPhoto(f) {
+    const id = ++loadId.current
+    vid.current.pause(); setPlaying(false); setAnimate(false)
+    const url = URL.createObjectURL(f), im = new Image(); im.src = url
+    try { await im.decode() } finally { URL.revokeObjectURL(url) }
+    const k = Math.min(1, Math.min(MAX_SIDE, rend.current.maxTex || 4096) / Math.max(im.naturalWidth, im.naturalHeight))
+    const b = document.createElement('canvas'); b.width = Math.round(im.naturalWidth * k); b.height = Math.round(im.naturalHeight * k)
+    b.getContext('2d', { willReadFrequently: true }).drawImage(im, 0, 0, b.width, b.height); im.src = ''
+    if (base.current && base.current !== b) { base.current.width = base.current.height = 0 } // free the previous photo right away (iOS counts canvas memory)
+    base.current = b; lm.current = null; vsrc.current = null; setSegOK(false); setFaceOK(false); setThumbs({})
+    rend.current.setImage(b); rend.current.setOriginal(b); freshEdit(); setMaskC(null); setSegC(null); setMode('photo'); setHas(true); setCat(null)
+    setToast('Detecting face…')
+    await new Promise(r => setTimeout(r, 30)) // let the photo appear first
+    const L = await lmkP.current
+    if (id !== loadId.current) return
+    let face = null
+    try { face = L?.detect(small(b)).faceLandmarks[0] } catch { /* detector failed: face tools stay off */ }
+    if (face) { lm.current = face; maskC.current = buildMask(face, b.width, b.height, maskC.current || undefined); rend.current.setMask(maskC.current); setFaceOK(true); setToast('') }
+    else setToast(L ? 'No face found — face tools are off' : '')
+    makeThumbs(b)
     segP.current ??= loadSegmenter().catch(() => null)
     const sg = await segP.current
-    if (sg) try { setHairC(hairMask(sg, b)); setHairOK(true); setVer(v => v + 1) } catch { /* no hair mask */ }
+    if (sg && id === loadId.current) try { setSegC(segMasks(sg, b)); setSegOK(true) } catch { /* no hair / person mask */ }
+    dirty.current = true
   }
   async function loadVideo(f) {
+    ++loadId.current
     const v = vid.current; v.pause(); v.src = URL.createObjectURL(f); v.muted = muted
-    await new Promise((res, rej) => { v.onloadeddata = res; v.onerror = () => rej(new Error('bad video')) })
+    await new Promise((res, rej) => { v.onloadeddata = res; v.onerror = () => rej(new Error('this video format is not supported')) })
     if (!isFinite(v.duration)) { v.currentTime = 1e101; await new Promise(r => (v.ontimeupdate = r)); v.ontimeupdate = null }
-    v.currentTime = 0; lm.current = null; setHairOK(false)
-    rend.current.setImage(v); freshEdit(); setMaskC(null); setHairC(null)
-    setVd(v.duration); setTrim([0, v.duration]); setVt(0); setMode('video'); setHas(true); setPlaying(false)
-    setStatus('Video loaded'); vlmk.current ??= await loadLandmarker('VIDEO').catch(() => null)
+    v.currentTime = 0; lm.current = null; setSegOK(false); setFaceOK(false)
+    const k = Math.min(1, VIDEO_SIDE / Math.max(v.videoWidth, v.videoHeight))
+    if (k < 1) { const c = document.createElement('canvas'); c.width = Math.round(v.videoWidth * k); c.height = Math.round(v.videoHeight * k); c.getContext('2d').drawImage(v, 0, 0, c.width, c.height); vsrc.current = c } else vsrc.current = null
+    if (base.current) { base.current.width = base.current.height = 0 }
+    rend.current.setImage(vsrc.current || v); rend.current.setOriginal(null); st.current.mode = 'video'; freshEdit(); setMaskC(null); setSegC(null)
+    setVd(v.duration); setTrim([0, v.duration]); setVt(0); setMode('video'); setHas(true); setPlaying(false); setCat(null)
+    setToast('Video loaded'); makeThumbs(vsrc.current || v)
+    vlmk.current ??= await loadLandmarker('VIDEO').catch(() => null)
+  }
+  // filter previews rendered from the user's own photo with a tiny throwaway renderer
+  function makeThumbs(src) {
+    try {
+      const w = src.videoWidth || src.width, h = src.videoHeight || src.height, k = 96 / Math.min(w, h)
+      const sm = document.createElement('canvas'); sm.width = Math.round(w * k); sm.height = Math.round(h * k); sm.getContext('2d').drawImage(src, 0, 0, sm.width, sm.height)
+      const oc = document.createElement('canvas'), r = createRenderer(oc), out = {}
+      r.setImage(sm)
+      for (const l of [{ id: 'none' }, ...LOOKS]) {
+        r.draw({ adj: l.id === 'none' ? ZERO : applyLooks(ZERO, [{ id: l.id, weight: 1 }], 1), ops: NO_OPS, aspect: 1, rot: 0 })
+        out[l.id] = oc.toDataURL('image/jpeg', .8)
+      }
+      r.dispose(); oc.width = oc.height = 0; sm.width = sm.height = 0
+      setThumbs(out)
+    } catch { /* previews are optional */ }
   }
   const togglePlay = () => { const v = vid.current; if (v.paused) { if (v.currentTime >= trim[1]) v.currentTime = trim[0]; v.play(); setPlaying(true) } else { v.pause(); setPlaying(false) } }
-
   const setMaskC = c => { maskC.current = c; rend.current.setMask(c) }
-  const setHairC = c => { hairC.current = c; rend.current.setHair(c) }
+  const setSegC = c => { segC.current = c; rend.current.setHair(c) }
   const applyView = v => { viewRef.current = v; setView(v) }
-  function freshEdit() { // new photo/video: empty liquify field, empty history, reset zoom
+  function freshEdit() { // new photo/video: empty liquify field, empty history, default params, reset zoom
     rend.current.liqInit(); const [w, h] = rend.current.liqSize(); field.current = zeroField(w, h)
-    hist.current = []; redo.current = []; setCanUndo([false, false]); applyView({ z: 1, x: 0, y: 0 })
+    hist.current = []; redo.current = []; session.current = null; setCanUndo([false, false]); applyView({ z: 1, x: 0, y: 0 })
+    setP(PARAMS0); committed.current = PARAMS0; pRef.current = PARAMS0
   }
-  // ---- zoom & pan (two fingers, wheel, or one finger when no brush is active) ----
+
+  // ---------- history: brush strokes AND every slider / option change ----------
+  function pushHist(entry) {
+    entry.seq = ++seq.current
+    hist.current.push(entry); if (hist.current.length > HIST_CAP) { hist.current.shift(); if (session.current) session.current.trimmed = true }
+    redo.current = []; setCanUndo([true, false])
+  }
+  function commit() {
+    const now = pRef.current, before = committed.current
+    if (JSON.stringify(now) === JSON.stringify(before)) return
+    committed.current = now; pushHist({ t: 'p', before, after: now })
+  }
+  const edit = fn => { setP(fn); pendingCommit.current = true }           // a discrete change (tap): committed right away
+  const live = fn => setP(fn)                                              // a slider drag: committed when the finger lifts
+  const setParams = v => { pRef.current = v; committed.current = v; setP(v) }
+  function applyEntry(e, dir) {
+    if (e.t === 'liq') { const s = dir < 0 ? e.before : e.after; rend.current.liqRestore(s); pasteSnap(field.current, s) }
+    else if (e.t === 'heal') applyPatches(dir < 0 ? [...e.before].reverse() : e.after)
+    else setParams(dir < 0 ? e.before : e.after)
+    dirty.current = true
+  }
+  function undoAct() {
+    if (drag.current) return
+    commit()
+    const e = hist.current.pop(); if (!e) return
+    applyEntry(e, -1); redo.current.push(e); setCanUndo([hist.current.length > 0, true])
+  }
+  function redoAct() {
+    if (drag.current) return
+    const e = redo.current.pop(); if (!e) return
+    applyEntry(e, 1); hist.current.push(e); setCanUndo([true, redo.current.length > 0])
+  }
+  // ---------- tool sessions: ✕ cancels everything done since the tool opened, ✓ keeps it ----------
+  function openCat(c) {
+    commit()
+    session.current = { seq: seq.current, params: pRef.current, field: field.current?.b.slice(), trimmed: false }
+    setCat(c); setItem(DEFAULT_ITEM[c] ?? (c === 'filters' ? p.look : null))
+  }
+  function closeCat(keep) {
+    if (drag.current) return
+    commit()
+    const s = session.current
+    if (!keep && s) {
+      while (hist.current.length && hist.current[hist.current.length - 1].seq > s.seq) applyEntry(hist.current.pop(), -1)
+      if (s.trimmed) { setParams(s.params); const [w, h] = rend.current.liqSize(); const fs = { r: [0, 0, w, h], b: s.field }; rend.current.liqRestore(fs); field.current = { r: [0, 0, w, h], b: s.field.slice() } }
+      redo.current = []; setCanUndo([hist.current.length > 0, false])
+    }
+    session.current = null; setCat(null); setItem(null); hideRing(); dirty.current = true
+  }
+
+  // ---------- zoom & pan (two fingers, wheel, or one finger when no brush is active) ----------
   function baseCenter(v) { const r = cv.current.getBoundingClientRect(); return [r.left + r.width / 2 - v.x, r.top + r.height / 2 - v.y, r.width / v.z, r.height / v.z] }
   function clampView(z, x, y, W, H) { if (z < 1.02) return { z: 1, x: 0, y: 0 }; const mx = z * W / 2, my = z * H / 2; return { z, x: clampN(x, -mx, mx), y: clampN(y, -my, my) } }
   function zoomAbout(px, py, v, z) {
@@ -162,37 +297,45 @@ export default function App() {
       applyView(clampView(z, m[0] - g.cx - z * ux, m[1] - g.cy - z * uy, g.W, g.H))
     } else if (!g.pinch && P.length === 1) applyView(clampView(g.v.z, g.v.x + P[0].x - g.p0[0], g.v.y + P[0].y - g.p0[1], g.W, g.H))
   }
-  // ---- brushes ----
+
+  // ---------- brushes ----------
   const pt = e => { const r = cv.current.getBoundingClientRect(); return rend.current.mapPoint((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height) }
-  const srcW = () => (st.current.mode === 'video' ? vid.current.videoWidth : base.current.width)
-  const srcH = () => (st.current.mode === 'video' ? vid.current.videoHeight : base.current.height)
-  const tool = has ? (mode === 'photo' && tab === 'Skin' && healOn ? 'heal' : tab === 'Reshape' && liqOn ? 'liq' : null) : null
-  // brush size is relative to the on-screen photo, so zooming in gives finer control (like Hypic)
-  const rad = (t = tool) => Math.max(2, (t === 'liq' ? lsize : brush) * srcW() / 1000 / viewRef.current.z)
+  const liqMode = cat === 'reshape' && item in MODE_ID ? item : null
+  const tool = has ? (mode === 'photo' && cat === 'retouch' && item === 'heal' ? 'heal' : liqMode ? 'liq' : null) : null
+  // brush size is relative to the on-screen photo, so zooming in gives finer control
+  const rad = (t = tool) => Math.max(2, (t === 'liq' ? lsize : brush) * srcWH()[0] / 1000 / viewRef.current.z)
   function hideRing() { if (ringEl.current) ringEl.current.style.display = 'none' }
-  function showRing(x, y, t = tool) { // x, y in screen pixels
+  function showRing(x, y, t = tool) {
     const el = ringEl.current; if (!el || !t) return hideRing()
     const m = mainEl.current.getBoundingClientRect(), c = cv.current.getBoundingClientRect(), rr = rad(t) * c.width / cv.current.width
     Object.assign(el.style, { display: 'block', left: x - m.left - rr + 'px', top: y - m.top - rr + 'px', width: rr * 2 + 'px', height: rr * 2 + 'px' })
   }
-  useEffect(() => { // preview the brush size in the middle of the photo while the slider moves
+  useEffect(() => { // preview the brush size in the middle of the photo while the size slider moves
     if (!has || !tool || drag.current) return
     const c = cv.current.getBoundingClientRect(); showRing(c.left + c.width / 2, c.top + c.height / 2)
     clearTimeout(ringT.current); ringT.current = setTimeout(() => !drag.current && hideRing(), 700)
   }, [lsize, brush]) // eslint-disable-line react-hooks/exhaustive-deps
+  function personAt(x, y) { // 0..1 person mask value at a photo pixel (used when Protect background is on)
+    const s = segC.current; if (!s) return 1
+    const d = s.getContext('2d', { willReadFrequently: true }).getImageData(Math.min(s.width - 1, x / base.current.width * s.width | 0), Math.min(s.height - 1, y / base.current.height * s.height | 0), 1, 1).data
+    return d[1] / 255
+  }
   function heal([x, y]) {
-    const [dx, dy] = dispPx(field.current, x, y, srcW(), srcH()); x -= dx; y -= dy // aim at the pixel actually shown under the finger
+    let [dx, dy] = dispPx(field.current, x, y, base.current.width, base.current.height)
+    if (st.current.protect) { const k = personAt(x, y); dx *= k; dy *= k }
+    x -= dx; y -= dy // aim at the pixel actually shown under the finger
     const b = base.current, ctx = b.getContext('2d', { willReadFrequently: true }), r = rad('heal'), sx = x + 2.5 * r < b.width ? x + 2.5 * r : x - 2.5 * r
     const x0 = Math.max(0, Math.floor(x - r)), y0 = Math.max(0, Math.floor(y - r)), w = Math.min(b.width, Math.ceil(x + r)) - x0, h = Math.min(b.height, Math.ceil(y + r)) - y0
     if (w < 2 || h < 2) return
     cur.current.before.push({ x: x0, y: y0, img: ctx.getImageData(x0, y0, w, h) }) // small undo patch, never a full-photo copy
-    const t = document.createElement('canvas'); t.width = t.height = Math.ceil(2 * r)
-    const g = t.getContext('2d'); g.drawImage(b, sx - r, y - r, 2 * r, 2 * r, 0, 0, t.width, t.height)
+    const t = (healC.current ??= document.createElement('canvas')), size = Math.ceil(2 * r) // one reused scratch canvas
+    if (t.width !== size) { t.width = t.height = size } else t.getContext('2d').clearRect(0, 0, size, size)
+    const g = t.getContext('2d'); g.globalCompositeOperation = 'source-over'; g.drawImage(b, sx - r, y - r, 2 * r, 2 * r, 0, 0, size, size)
     const gr = g.createRadialGradient(r, r, r * .4, r, r, r); gr.addColorStop(0, '#000'); gr.addColorStop(1, 'rgba(0,0,0,0)')
-    g.globalCompositeOperation = 'destination-in'; g.fillStyle = gr; g.fillRect(0, 0, t.width, t.height)
+    g.globalCompositeOperation = 'destination-in'; g.fillStyle = gr; g.fillRect(0, 0, size, size)
     ctx.drawImage(t, x - r, y - r); rend.current.patchImage(ctx.getImageData(x0, y0, w, h), x0, y0); dirty.current = true
   }
-  function restoreStroke(a, b) { // Restore paints the original back; dabs every 12% of the radius so swipes stay smooth
+  function restoreStroke(a, b) {
     const r = rad('liq'), n = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / (r * .12)))
     for (let i = 1; i <= n; i++) rend.current.liqDab(4, a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n, r, lstr * .25)
     dirty.current = true
@@ -200,13 +343,13 @@ export default function App() {
   function holdTick(now) { // Bloat / Pucker / Twirl act continuously while held, at the same speed on every phone
     if (!drag.current || cur.current?.t !== 'liq') return
     const dt = Math.min(50, now - cur.current.tt); cur.current.tt = now
-    const id = MODE_ID[liqMode], k = lstr * (id === 3 ? .07 : .035) * dt / 16.7
+    const id = MODE_ID[cur.current.mode], k = lstr * (id === 3 ? .07 : .035) * dt / 16.7
     if (k > 0) { rend.current.liqDab(id, last.current[0], last.current[1], rad('liq'), k); dirty.current = true }
     tick.current = requestAnimationFrame(holdTick)
   }
   function beginStroke(e) {
-    rend.current.liqBox() // clear any stale region
-    cur.current = tool === 'heal' ? { t: 'heal', before: [] } : { t: 'liq', tt: performance.now() }
+    rend.current.liqBox()
+    cur.current = tool === 'heal' ? { t: 'heal', before: [] } : { t: 'liq', tt: performance.now(), mode: liqMode }
     drag.current = true; last.current = pt(e); showRing(e.clientX, e.clientY)
     if (tool === 'heal') return heal(last.current)
     const id = MODE_ID[liqMode]
@@ -214,7 +357,6 @@ export default function App() {
     else if (id === 4) restoreStroke(last.current, last.current)
     else tick.current = requestAnimationFrame(holdTick)
   }
-  function pushHist(entry) { hist.current.push(entry); if (hist.current.length > 30) hist.current.shift(); redo.current = []; setCanUndo([true, false]) }
   function endStroke() {
     if (!drag.current) return
     drag.current = false; cancelAnimationFrame(tick.current); rend.current.pushEnd()
@@ -228,7 +370,7 @@ export default function App() {
       pushHist({ t: 'heal', before: c.before, after: c.before.map(q => ({ x: q.x, y: q.y, img: ctx.getImageData(q.x, q.y, q.img.width, q.img.height) })) })
     }
   }
-  function cancelStroke() { // second finger landed: this is a pinch, not a stroke, so undo what the first finger did
+  function cancelStroke() { // a second finger landed: it's a pinch, so undo what the first finger did
     if (!drag.current) return
     drag.current = false; cancelAnimationFrame(tick.current); rend.current.pushEnd()
     const c = cur.current; cur.current = null
@@ -240,27 +382,15 @@ export default function App() {
     const ctx = base.current.getContext('2d', { willReadFrequently: true })
     for (const q of list) { ctx.putImageData(q.img, q.x, q.y); rend.current.patchImage(q.img, q.x, q.y) }
   }
-  function undoAct() {
-    if (drag.current) return
-    const e = hist.current.pop(); if (!e) return
-    if (e.t === 'liq') { rend.current.liqRestore(e.before); pasteSnap(field.current, e.before) } else applyPatches([...e.before].reverse())
-    redo.current.push(e); setCanUndo([hist.current.length > 0, true]); dirty.current = true
-  }
-  function redoAct() {
-    if (drag.current) return
-    const e = redo.current.pop(); if (!e) return
-    if (e.t === 'liq') { rend.current.liqRestore(e.after); pasteSnap(field.current, e.after) } else applyPatches(e.after)
-    hist.current.push(e); setCanUndo([true, redo.current.length > 0]); dirty.current = true
-  }
   function resetLiq() {
     if (drag.current) return
     const [w, h] = rend.current.liqSize(), before = { r: [0, 0, w, h], b: field.current.b.slice() }, after = zeroField(w, h)
     rend.current.liqRestore(after); field.current = zeroField(w, h); pushHist({ t: 'liq', before, after }); dirty.current = true
   }
-  // ---- pointer routing: 1 finger = brush (or pan when no brush), 2 fingers = pinch zoom ----
+  // ---------- pointer routing: 1 finger = brush (or pan when zoomed), 2 fingers = pinch zoom ----------
   function onDown(e) {
-    if (!has) return
-    try { cv.current.setPointerCapture(e.pointerId) } catch { /* synthetic or stale pointer */ }
+    if (!has || restoring) return
+    try { cv.current.setPointerCapture(e.pointerId) } catch { /* synthetic pointer */ }
     ptrs.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
     if (ptrs.current.size >= 2) { cancelStroke(); startGesture(); return }
     if (tool) beginStroke(e); else if (viewRef.current.z > 1) startGesture()
@@ -270,13 +400,13 @@ export default function App() {
     if (gest.current) return updateGesture()
     if (tool && (drag.current || e.pointerType === 'mouse')) showRing(e.clientX, e.clientY)
     if (!drag.current) return
-    const co = e.nativeEvent.getCoalescedEvents?.(), list = co && co.length ? co : [e.nativeEvent], id = MODE_ID[liqMode]
+    const co = e.nativeEvent.getCoalescedEvents?.(), list = co && co.length ? co : [e.nativeEvent], id = MODE_ID[cur.current?.mode]
     for (const ev of list) {
-      const p = pt(ev)
-      if (cur.current?.t === 'heal') heal(p)
-      else if (id === 0) { rend.current.pushTo(p[0], p[1], rad('liq'), lstr); dirty.current = true }
-      else if (id === 4) restoreStroke(last.current, p)
-      last.current = p
+      const q = pt(ev)
+      if (cur.current?.t === 'heal') heal(q)
+      else if (id === 0) { rend.current.pushTo(q[0], q[1], rad('liq'), lstr); dirty.current = true }
+      else if (id === 4) restoreStroke(last.current, q)
+      last.current = q
     }
   }
   function onUp(e) {
@@ -285,180 +415,203 @@ export default function App() {
     endStroke()
     if (e.pointerType !== 'mouse') hideRing()
   }
+
+  // ---------- export ----------
   async function deliver(blob, name) {
     const file = new File([blob], name, { type: blob.type })
-    if (matchMedia('(pointer:coarse)').matches && navigator.canShare?.({ files: [file] })) {
+    if (PHONE && navigator.canShare?.({ files: [file] })) {
       try { await navigator.share({ files: [file] }); return } catch (e) { if (e.name === 'AbortError') return }
     }
-    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click()
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 4000)
   }
   async function save(type) {
+    setSheet(false); commit()
     const blob = await new Promise(r => cv.current.toBlob(r, type, 0.95))
+    if (!blob) return setToast('Could not save — try again')
     deliver(blob, 'edit.' + (type === 'image/png' ? 'png' : 'jpg'))
   }
   async function exportClip() {
-    if (exp.current) return
+    setSheet(false)
+    if (exp.current || typeof MediaRecorder === 'undefined') return setToast('Video export is not supported in this browser')
     const v = vid.current, isPhoto = mode === 'photo', stream = cv.current.captureStream(window.CanvasCaptureMediaStreamTrack?.prototype.requestFrame ? 0 : 30)
     trk.current = stream.getVideoTracks()[0]
     if (!isPhoto) {
       if (!muted) (v.captureStream?.() || new MediaStream()).getAudioTracks().forEach(t => stream.addTrack(t))
       v.currentTime = trim[0]; v.playbackRate = speed; await v.play()
     } else t0.current = performance.now()
-    const mt = ['video/mp4;codecs=avc1.42E01E', 'video/webm;codecs=vp8', 'video/webm', 'video/mp4'].find(m => MediaRecorder.isTypeSupported(m))
+    const mt = ['video/mp4;codecs=avc1.42E01E', 'video/mp4', 'video/webm;codecs=vp8', 'video/webm'].find(m => MediaRecorder.isTypeSupported(m))
     const rec = new MediaRecorder(stream, { mimeType: mt, videoBitsPerSecond: 5e6 }), chunks = []
     rec.ondataavailable = e => e.data.size && chunks.push(e.data)
     const stopped = new Promise(r => (rec.onstop = r))
     exp.current = isPhoto ? 'photo' : 'video'; dirty.current = true; setBusy(true); rec.start(200)
     fr.current = 0; const started = performance.now()
-    if (isPhoto) { // wait for the clip length AND a minimum number of rendered frames (slow devices render fewer)
-      while ((performance.now() - started < dur * 1000 || fr.current < 8) && performance.now() - started < dur * 4000) await new Promise(r => setTimeout(r, 50))
-    }
+    if (isPhoto) { while ((performance.now() - started < dur * 1000 || fr.current < 8) && performance.now() - started < dur * 4000) await new Promise(r => setTimeout(r, 50)) }
     else await new Promise(r => { const iv = setInterval(() => { if (v.currentTime >= trim[1] || v.ended) { clearInterval(iv); r() } }, 40) })
-    if (!isPhoto) { // make sure very slow devices still deliver enough frames for the encoder
-      v.pause(); const w0 = performance.now()
-      while (fr.current < 8 && performance.now() - w0 < 3000) await new Promise(r => setTimeout(r, 50))
-    }
+    if (!isPhoto) { v.pause(); const w0 = performance.now(); while (fr.current < 8 && performance.now() - w0 < 3000) await new Promise(r => setTimeout(r, 50)) }
     rec.requestData?.(); rec.stop(); await stopped
     if (!isPhoto) { v.pause(); v.playbackRate = speed; v.currentTime = trim[0]; setPlaying(false) }
     exp.current = null; trk.current = null; setBusy(false); dirty.current = true
     deliver(new Blob(chunks, { type: mt }), 'clip.' + (mt.includes('mp4') ? 'mp4' : 'webm'))
   }
-  const resetAll = () => { setAdj({ ...COLOR_DEFAULT, ...PORTRAIT_DEFAULT }); setShape(SHAPE_DEFAULT); setRatio('Original'); setRot(0); setStack([]); setNote(''); setHairAmt(0); setMot(0) }
-  const autoRetouch = () => setAdj(a => ({ ...a, smooth: .35, teeth: .3, eyesBright: .25, sharpen: Math.max(a.sharpen, .2) }))
-  const A = k => v => setAdj(a => ({ ...a, [k]: v })), S = k => v => setShape(s => ({ ...s, [k]: v }))
-  const cap = k => k[0].toUpperCase() + k.slice(1), pickHair = h => { setHairHex(h); if (!hairAmt) setHairAmt(.8) }
 
+  // ---------- control panel for the open tool ----------
+  const A = k => ({ value: p.adj[k], set: v => live(q => ({ ...q, adj: { ...q.adj, [k]: v } })) })
+  const pick = (id, fn) => { setItem(id); fn?.() }
+  function controls() {
+    const S = (label, value, onChange, o = {}) => <HSlider key={label} label={label} value={value} onChange={onChange} onCommit={commit} {...o} />
+    if (cat === 'filters') return p.look ? S('Filter intensity', p.lookAmt, v => live(q => ({ ...q, lookAmt: v })), { min: 0, max: 1 }) : <Hint>Pick a filter</Hint>
+    if (cat === 'adjust') { const a = A(item); return S(ADJUST.find(x => x[0] === item)[1], a.value, a.set, UNIPOLAR.has(item) ? { min: 0, max: 1 } : { min: -1, max: 1, bipolar: true }) }
+    if (cat === 'retouch') {
+      if (item === 'heal') return mode === 'photo' ? S('Brush size', brush, setBrush, { min: 5, max: 60, step: 1, show: v => Math.round(v) }) : <Hint>Blemish brush works on photos</Hint>
+      if (item === 'auto') { const k = clampN(p.adj.smooth / .45, 0, 1); return S('Auto intensity', k, v => live(q => ({ ...q, adj: { ...q.adj, smooth: .45 * v, teeth: .35 * v, eyesBright: .3 * v, sharpen: .2 * v } })), { min: 0, max: 1 }) }
+      const a = A(item); return S(RETOUCH.find(x => x[0] === item)[1], a.value, a.set, { min: 0, max: 1 })
+    }
+    if (cat === 'reshape') {
+      if (liqMode) return <>{S('Size', lsize, setLsize, { min: 10, max: 200, step: 1, show: v => Math.round(v / 2), caption: 'Size' })}{S('Strength', lstr, setLstr, { min: .1, max: 1, caption: 'Strength' })}</>
+      return faceOK ? S(FACE.find(x => x[0] === item)[1], p.shape[item], v => live(q => ({ ...q, shape: { ...q.shape, [item]: v } })), { min: -1, max: 1, bipolar: true }) : <Hint>No face found in this {mode}</Hint>
+    }
+    if (cat === 'hair') return mode !== 'photo' ? <Hint>Hair color works on photos</Hint> : !segOK ? <Hint>Finding hair…</Hint> : S('Intensity', p.hairAmt, v => live(q => ({ ...q, hairAmt: v })), { min: 0, max: 1 })
+    if (cat === 'crop') return S('Straighten', p.rot, v => live(q => ({ ...q, rot: v })), { min: -30, max: 30, step: .5, bipolar: true, show: v => `${v > 0 ? '+' : ''}${v.toFixed(1).replace('.0', '')}°` })
+    if (cat === 'motion') return <>
+      {S('Motion strength', p.motAmt, v => live(q => ({ ...q, motAmt: v })), { min: 0, max: 2 })}
+      {mode === 'photo' && <div className="flex items-center gap-2 pb-1">
+        {[2, 3, 5, 8].map(s => <button key={s} onClick={() => setDur(s)} className={`press px-3 h-8 rounded-full text-[12px] ${dur === s ? 'bg-white text-black' : 'bg-[#1c1c1e] text-[#8e8e93]'}`}>{s}s</button>)}
+        <span className="flex-1" />
+        <button onClick={() => { t0.current = performance.now(); setAnimate(a => !a) }} className="press px-3 h-8 rounded-full text-[12px] bg-[#1c1c1e]">{animate ? 'Stop' : 'Preview'}</button>
+      </div>}
+    </>
+    if (cat === 'video') {
+      if (item === 'trimStart') return S('Trim start', trim[0], x => setTrim(([, e]) => [Math.min(x, e - .1), e]), { min: 0, max: vd, step: .05, show: fmtS })
+      if (item === 'trimEnd') return S('Trim end', trim[1], x => setTrim(([s]) => [s, Math.max(x, s + .1)]), { min: 0, max: vd, step: .05, show: fmtS })
+      if (item === 'speed') return S('Speed', speed, setSpeed, { min: .25, max: 2, step: .05, show: v => v.toFixed(2).replace(/0$/, '') + '×' })
+      return <Hint>{muted ? 'Sound is off' : 'Sound is on'}</Hint>
+    }
+    return null
+  }
+  const fmtS = v => v.toFixed(1) + 's'
+  function items() {
+    if (cat === 'filters') return <>
+      <Tile id="none" label="Original" active={!p.look} onClick={() => { setItem(null); edit(q => ({ ...q, look: null })) }}>{thumbs.none ? <img src={thumbs.none} alt="" className="w-12 h-12 rounded-full object-cover" /> : null}</Tile>
+      {LOOKS.map(l => <Tile key={l.id} id={l.id} label={l.name} active={p.look === l.id} onClick={() => { setItem(l.id); edit(q => ({ ...q, look: l.id, lookAmt: q.look === l.id ? q.lookAmt : 1 })) }}>
+        {thumbs[l.id] ? <img src={thumbs[l.id]} alt="" className={`w-12 h-12 rounded-full object-cover ${p.look === l.id ? 'ring-2 ring-white ring-offset-2 ring-offset-black' : ''}`} /> : null}</Tile>)}
+    </>
+    if (cat === 'adjust') return ADJUST.map(([k, l, ic]) => <Tile key={k} id={k} label={l} icon={ic} active={item === k} dot={p.adj[k] !== 0} onClick={() => pick(k)} />)
+    if (cat === 'retouch') return RETOUCH.map(([k, l, ic]) => <Tile key={k} id={k} label={l} icon={ic} active={item === k} disabled={(k === 'heal' && mode !== 'photo') || (k !== 'heal' && !faceOK)}
+      dot={k === 'auto' ? false : k !== 'heal' && p.adj[k] > 0} onClick={() => pick(k, () => { if (k === 'auto' && !p.adj.smooth) edit(q => ({ ...q, adj: { ...q.adj, smooth: .45 * .7, teeth: .35 * .7, eyesBright: .3 * .7, sharpen: .2 * .7 } })) })} />)
+    if (cat === 'reshape') return <>
+      {LIQUIFY.map(([k, l, ic]) => <Tile key={k} id={k} label={l} icon={ic} active={item === k} onClick={() => pick(k)} />)}
+      <span className="shrink-0 w-px h-10 bg-[#2c2c2e] mx-1 self-start mt-1" />
+      {FACE.map(([k, l, ic]) => <Tile key={k} id={k} label={l} icon={ic} active={item === k} disabled={!faceOK} dot={p.shape[k] !== 0} onClick={() => pick(k)} />)}
+    </>
+    if (cat === 'hair') return <>
+      <Tile id="nohair" label="None" icon="none" active={!p.hairAmt} onClick={() => edit(q => ({ ...q, hairAmt: 0 }))} disabled={!segOK} />
+      {HAIR.map(([l, hx]) => <Tile key={hx} id={hx} label={l} active={!!p.hairAmt && p.hairHex === hx} disabled={!segOK} onClick={() => edit(q => ({ ...q, hairHex: hx, hairAmt: q.hairAmt || .8 }))}>
+        <span className="w-8 h-8 rounded-full border border-white/20" style={{ background: hx }} /></Tile>)}
+      <label className={`press shrink-0 w-[64px] flex flex-col items-center gap-1.5 ${segOK ? '' : 'opacity-30 pointer-events-none'}`}>
+        <span className="w-12 h-12 rounded-full grid place-items-center bg-[#1c1c1e]"><Icon name="palette" /></span><span className="text-[11px] text-[#8e8e93]">Custom</span>
+        <input aria-label="Custom hair color" type="color" value={p.hairHex} className="sr-only" onChange={e => live(q => ({ ...q, hairHex: e.target.value, hairAmt: q.hairAmt || .8 }))} onBlur={commit} />
+      </label>
+    </>
+    if (cat === 'crop') return Object.keys(RATIOS).map(r => <Tile key={r} id={r} label={r === 'original' ? 'Original' : r} active={p.ratio === r} onClick={() => { setItem(r); edit(q => ({ ...q, ratio: r })) }}>
+      <span className="border-[1.6px] border-current rounded-[3px]" style={r === 'original' ? { width: 20, height: 16, borderStyle: 'dashed' } : { width: RATIOS[r] >= 1 ? 20 : 20 * RATIOS[r], height: RATIOS[r] >= 1 ? 20 / RATIOS[r] : 20 }} /></Tile>)
+    if (cat === 'motion') return MOTIONS.map(([k, l, id]) => <Tile key={k} id={k} label={l} icon={id === 0 ? 'none' : 'motion'} active={p.mot === id} onClick={() => { setItem(k); edit(q => ({ ...q, mot: id })) }} />)
+    if (cat === 'video') return <>
+      <Tile id="trimStart" label="Trim start" icon="scissors" active={item === 'trimStart'} onClick={() => pick('trimStart')} />
+      <Tile id="trimEnd" label="Trim end" icon="scissors" active={item === 'trimEnd'} onClick={() => pick('trimEnd')} />
+      <Tile id="speed" label="Speed" icon="speed" active={item === 'speed'} onClick={() => pick('speed')} />
+      <Tile id="sound" label={muted ? 'Muted' : 'Sound'} icon={muted ? 'mute' : 'sound'} active={item === 'sound'} onClick={() => pick('sound', () => setMuted(m => !m))} />
+    </>
+    return null
+  }
+  const catTitle = CATS.find(c => c[0] === cat)?.[1]
+  const cats = CATS.filter(c => c[0] !== 'video' || mode === 'video')
+
+  // ---------- layout ----------
   return (
-    <div className="h-full flex flex-col md:flex-row bg-neutral-950 text-neutral-200 select-none" onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); load(e.dataTransfer.files[0]) }}>
-      <div className="flex-1 min-h-0 flex flex-col">
-        <header className="flex items-center gap-2 px-3 py-2 border-b border-white/5">
-          <span className="font-semibold text-sm mr-auto bg-gradient-to-r from-lime-200 to-emerald-300 bg-clip-text text-transparent">Portrait Studio</span>
-          {busy && <span className="rec text-xs text-red-400">● Recording</span>}
-          {status && !busy && <span className="hidden sm:inline text-[11px] text-neutral-500">{status}</span>}
-          <label className="px-3 py-2 rounded-xl text-xs bg-white/5 hover:bg-white/10 cursor-pointer">Open photo / video<input type="file" accept="image/*,video/*" hidden onChange={e => { load(e.target.files[0]); e.target.value = '' }} /></label>
-          {has && mode === 'photo' && <><Btn on={() => save('image/png')}>PNG</Btn><Btn on={() => save('image/jpeg')} cls="!bg-lime-300 !text-black">Save</Btn></>}
-          {has && mode === 'video' && <Btn on={exportClip} cls="!bg-lime-300 !text-black">Export video</Btn>}
-        </header>
-        <main ref={mainEl} className="flex-1 min-h-0 relative overflow-hidden bg-[radial-gradient(ellipse_at_center,#1c1c22,#0a0a0a)]">
-          {!has && <label className="absolute inset-6 grid place-items-center rounded-3xl border-2 border-dashed border-white/10 text-center text-neutral-500 cursor-pointer text-sm anim-in">
-            <div><div className="text-4xl mb-2">📷</div>Tap to open a photo or video<br /><span className="text-xs">or drop one here</span>
-              <input type="file" accept="image/*,video/*" hidden onChange={e => { load(e.target.files[0]); e.target.value = '' }} /></div></label>}
-          <canvas ref={cv} onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp} onPointerLeave={e => e.pointerType === 'mouse' && !drag.current && hideRing()}
-            className="absolute inset-3 m-auto max-w-[calc(100%-1.5rem)] max-h-[calc(100%-1.5rem)] rounded-lg shadow-2xl"
-            style={{ touchAction: 'none', cursor: tool ? 'none' : view.z > 1 ? 'grab' : 'default', visibility: has ? 'visible' : 'hidden', transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})`, willChange: 'transform' }} />
-          <div ref={ringEl} data-testid="brush-ring" className="pointer-events-none absolute rounded-full border-2 border-white/90 shadow-[0_0_0_1px_rgba(0,0,0,.5)]" style={{ display: 'none' }} />
-          {has && tool === 'liq' && <div className="absolute bottom-4 left-4 flex gap-2 anim-in">
-            <button aria-label="Undo edit" disabled={!canUndo[0]} onClick={undoAct} className="w-11 h-11 rounded-full bg-black/60 backdrop-blur border border-white/10 disabled:opacity-30">↶</button>
-            <button aria-label="Redo edit" disabled={!canUndo[1]} onClick={redoAct} className="w-11 h-11 rounded-full bg-black/60 backdrop-blur border border-white/10 disabled:opacity-30">↷</button>
-          </div>}
-          {has && view.z > 1 && <button onClick={() => applyView({ z: 1, x: 0, y: 0 })} className="absolute top-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-full text-[11px] bg-black/60 backdrop-blur border border-white/10 anim-in">{view.z.toFixed(1)}× · Fit</button>}
-          {has && <button aria-label="Hold to compare" onContextMenu={e => e.preventDefault()}
-            onPointerDown={() => setCompare(true)} onPointerUp={() => setCompare(false)} onPointerLeave={() => setCompare(false)} onPointerCancel={() => setCompare(false)}
-            className={`absolute bottom-4 right-4 w-12 h-12 rounded-full backdrop-blur text-lg border border-white/10 ${compare ? 'bg-lime-300 text-black ring' : 'bg-black/60'}`} style={{ touchAction: 'none' }}>◐</button>}
-        </main>
-        {has && mode === 'video' && <div className="flex items-center gap-3 px-4 py-2 border-t border-white/5 anim-in">
-          <Btn on={togglePlay} aria-label="Play/Pause" cls="w-10">{playing ? '❚❚' : '▶'}</Btn>
-          <input aria-label="Seek" type="range" className="flex-1 accent-lime-300" min={trim[0]} max={trim[1]} step=".01" value={Math.min(Math.max(vt, trim[0]), trim[1])}
-            onChange={e => { vid.current.currentTime = +e.target.value; setVt(+e.target.value) }} />
-          <span className="text-[11px] text-neutral-500 tabular-nums">{fmt(vt)} / {fmt(vd)}</span>
-        </div>}
-      </div>
-      <aside className="h-[46dvh] md:h-full md:w-80 flex flex-col bg-neutral-900 border-t md:border-t-0 md:border-l border-white/5">
-        <div key={tab} className="flex-1 overflow-y-auto p-4 anim-in">
-          {tab === 'Reshape' && <>
-            <H>Liquify</H>
-            <div className="grid grid-cols-5 gap-1.5 mb-4">{MODES.map(m => (
-              <button key={m} aria-label={m} onClick={() => { setLiqMode(m); setLiqOn(true) }}
-                className={`py-2 rounded-xl flex flex-col items-center gap-0.5 text-[10px] ${liqMode === m && liqOn ? 'bg-lime-300 text-black font-medium' : 'bg-white/5 hover:bg-white/10 text-neutral-300'}`}>
-                <span className="text-base leading-none">{{ Push: '✋', Bloat: '⊕', Pucker: '⊖', Twirl: '↻', Restore: '⟲' }[m]}</span>{m}</button>))}
-            </div>
-            <Slider l="Brush size" v={lsize} min={10} max={200} step={1} def={60} on={setLsize} />
-            <Slider l="Strength" v={lstr} min={.1} max={1} def={.8} on={setLstr} />
-            <div className="flex gap-2 mb-2 flex-wrap">
-              <Btn active={liqOn} on={() => setLiqOn(o => !o)}>{liqOn ? 'Brush on' : 'Brush off'}</Btn>
-              <Btn on={undoAct}>Undo stroke</Btn><Btn on={redoAct}>Redo stroke</Btn><Btn on={resetLiq}>Reset liquify</Btn>
-            </div>
-            <p className="text-[11px] text-neutral-500 mb-5">Drag to push. Hold for Bloat, Pucker and Twirl. Paint with Restore to undo part of an edit. Pinch with two fingers to zoom in for detail, and the brush stays the same size on screen.</p>
-            <div className="border-t border-white/5 pt-4">
-              <H>Face</H>
-              <Slider l="Slim face / jaw" v={shape.slim} on={S('slim')} />
-              <Slider l="Eye enlarge" v={shape.eyes} on={S('eyes')} />
-              <Slider l="Nose slim" v={shape.nose} on={S('nose')} />
-              <Slider l="Lip plump" v={shape.lips} on={S('lips')} />
-              <Slider l="Smile lift" v={shape.smile} on={S('smile')} />
-              <Btn on={() => setShape(SHAPE_DEFAULT)}>Reset reshape</Btn>
-            </div>
-          </>}
-          {tab === 'Skin' && <>
-            <Btn on={autoRetouch} cls="w-full mb-4 !text-black !bg-gradient-to-r from-lime-300 via-emerald-200 to-lime-300 shimmer">✨ Auto retouch</Btn>
-            <Slider l="Skin smoothing" v={adj.smooth} min={0} on={A('smooth')} />
-            <Slider l="Teeth whitening" v={adj.teeth} min={0} on={A('teeth')} />
-            <Slider l="Eye brightening" v={adj.eyesBright} min={0} on={A('eyesBright')} />
-            {mode === 'photo' && <div className="border-t border-white/5 pt-4 mt-1">
-              <div className="flex gap-2 mb-4"><Btn active={healOn} on={() => setHealOn(h => !h)}>Spot heal brush</Btn><Btn on={undoAct}>Undo</Btn><Btn on={redoAct}>Redo</Btn></div>
-              <Slider l="Brush size" v={brush} min={5} max={60} def={20} on={setBrush} />
-              <p className="text-[11px] text-neutral-500">Paint over a blemish. Pinch to zoom for small spots. Double-tap any slider to reset it.</p>
-            </div>}
-          </>}
-          {tab === 'Hair' && <>
-            <H>Hair color</H>
-            <div className="flex flex-wrap gap-2 mb-4">
-              {HAIR.map(h => <button key={h} aria-label={'Hair ' + h} onClick={() => pickHair(h)} className={`w-9 h-9 rounded-full border-2 ${hairHex === h && hairAmt ? 'border-lime-300 scale-110' : 'border-white/10'}`} style={{ background: h }} />)}
-              <input aria-label="Custom hair color" type="color" value={hairHex} onChange={e => pickHair(e.target.value)} className="w-9 h-9 rounded-full bg-transparent" />
-            </div>
-            <Slider l="Intensity" v={hairAmt} min={0} on={setHairAmt} />
-            <p className="text-[11px] text-neutral-500 mb-3">{mode === 'video' ? 'Hair color works on photos only for now.' : hairOK ? 'Hair detected. Highlights and shadows are kept.' : 'Hair detection runs after you open a photo (needs the model download once).'}</p>
-            <Btn on={() => setHairAmt(0)}>Remove color</Btn>
-          </>}
-          {tab === 'Color' && <>
-            <H>Looks</H>
-            <div className="flex gap-2 overflow-x-auto pb-2 mb-2 -mx-1 px-1">
-              {LOOKS.map(l => <Btn key={l.id} active={stack.includes(l.id)} cls="whitespace-nowrap" on={() => setStack(x => x.includes(l.id) ? x.filter(i => i !== l.id) : [...x, l.id])}>{l.name}</Btn>)}
-            </div>
-            <p className="text-[11px] text-neutral-500 mb-3">Tap several looks to stack them.</p>
-            {stack.length > 0 && <Slider l="Look strength" v={lookAmt} min={0} max={1.5} def={1} on={setLookAmt} />}
-            <details className="mb-4 text-xs"><summary className="cursor-pointer text-neutral-400 mb-3">AI prompt preview</summary>
-              <Slider l="Subject lock" v={lock} min={0} max={1} def={.7} on={setLock} />
-              <textarea aria-label="Direction note" value={note} onChange={e => setNote(e.target.value)} placeholder="Add a direction, e.g. rain-soaked street at night" className="w-full bg-white/5 rounded-lg p-2 mb-2 text-xs" rows={2} />
-              <pre className="whitespace-pre-wrap text-[11px] text-neutral-400">{compiled.prompt}{'\n'}strength {compiled.params.strength} · guidance {compiled.params.guidance} · seed {compiled.params.seed}</pre>
-            </details>
-            <H>Light</H>
-            {['exposure', 'contrast', 'highlights', 'shadows'].map(k => <Slider key={k} l={cap(k)} v={adj[k]} on={A(k)} />)}
-            <H>Color</H>
-            {['warmth', 'tint', 'vibrance', 'saturation'].map(k => <Slider key={k} l={cap(k)} v={adj[k]} on={A(k)} />)}
-            <H>Effects</H>
-            {['fade', 'sharpen', 'vignette', 'grain'].map(k => <Slider key={k} l={cap(k)} v={adj[k]} min={0} on={A(k)} />)}
-            <Btn on={() => { setStack([]); setAdj(a => ({ ...a, ...COLOR_DEFAULT })) }}>Reset color</Btn>
-          </>}
-          {tab === 'Motion' && <>
-            <H>Camera motion</H>
-            <div className="flex flex-wrap gap-2 mb-4">{MOTIONS.map(([nm, id]) => <Btn key={nm} active={mot === id} on={() => setMot(id)}>{nm}</Btn>)}</div>
-            <Slider l="Motion strength" v={motAmt} min={0} max={2} def={1} on={setMotAmt} />
-            {mode === 'photo' ? <>
-              <H>Photo to clip</H>
-              <Slider l="Clip length (s)" v={dur} min={1} max={8} step={.5} def={3} on={setDur} />
-              <div className="flex gap-2"><Btn active={animate} on={() => { t0.current = performance.now(); setAnimate(a => !a) }}>{animate ? 'Stop preview' : 'Preview'}</Btn><Btn on={exportClip} cls="!bg-lime-300 !text-black">Export clip</Btn></div>
-            </> : <>
-              <H>Video</H>
-              <Slider l="Trim start (s)" v={trim[0]} min={0} max={vd} step={.05} on={x => setTrim(([, e]) => [Math.min(x, e - .1), e])} />
-              <Slider l="Trim end (s)" v={trim[1]} min={0} max={vd} step={.05} def={vd} on={x => setTrim(([s]) => [s, Math.max(x, s + .1)])} />
-              <Slider l="Speed" v={speed} min={.25} max={2} def={1} on={setSpeed} />
-              <Btn active={muted} on={() => setMuted(m => !m)}>{muted ? '🔇 Muted' : '🔊 Sound on'}</Btn>
-            </>}
-          </>}
-          {tab === 'Crop' && <>
-            <div className="flex gap-2 mb-5 flex-wrap">{Object.keys(RATIOS).map(r => <Btn key={r} active={ratio === r} on={() => setRatio(r)}>{r}</Btn>)}</div>
-            <Slider l="Straighten (°)" v={rot} min={-30} max={30} on={setRot} />
-            <Btn on={() => { setRot(0); setRatio('Original') }}>Reset crop</Btn>
-          </>}
-          <div className="mt-6"><Btn on={resetAll} cls="w-full text-neutral-400">Reset everything</Btn></div>
+    <div className="h-full flex flex-col bg-black text-white" onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); load(e.dataTransfer.files[0]) }}>
+      <input ref={fileIn} type="file" accept="image/*,video/*" hidden onChange={e => { load(e.target.files[0]); e.target.value = '' }} />
+      {/* top bar */}
+      <header className="h-12 shrink-0 flex items-center px-2" style={{ paddingTop: 'env(safe-area-inset-top)' }}>
+        <IconBtn icon={has ? 'close' : 'plus'} label={has ? 'New photo' : 'Open photo'} onClick={() => fileIn.current.click()} />
+        <div className="flex-1 flex justify-center gap-1">
+          {has && <><IconBtn icon="undo" label="Undo" disabled={!canUndo[0]} onClick={undoAct} /><IconBtn icon="redo" label="Redo" disabled={!canUndo[1]} onClick={redoAct} /></>}
         </div>
-        <nav className="grid grid-cols-6 border-t border-white/5" style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}>
-          {TABS.map(([t, i]) => (
-            <button key={t} onClick={() => setTab(t)} className={`py-2.5 text-[10px] flex flex-col items-center gap-0.5 ${tab === t ? 'text-lime-300' : 'text-neutral-500'}`}>
-              <span className="text-lg leading-none">{i}</span>{t}</button>))}
-        </nav>
-      </aside>
+        {busy ? <span className="rec text-[13px] text-[#ff453a] px-3">● Exporting</span>
+          : <button aria-label="Save" disabled={!has} onClick={() => setSheet(true)} className="press h-8 px-4 rounded-full bg-white text-black text-[13px] font-semibold flex items-center gap-1.5 disabled:opacity-30"><Icon name="download" size={16} />Save</button>}
+      </header>
+
+      {/* photo */}
+      <main ref={mainEl} className="flex-1 min-h-0 relative overflow-hidden">
+        {!has && <button onClick={() => fileIn.current.click()} className="press absolute inset-0 m-auto w-56 h-56 rounded-3xl bg-[#111] flex flex-col items-center justify-center gap-3 fade-in">
+          <span className="w-14 h-14 rounded-full bg-white text-black grid place-items-center"><Icon name="plus" size={26} /></span>
+          <span className="text-[15px] font-medium">Open a photo or video</span>
+          <span className="text-[12px] text-[#8e8e93]">Everything stays on your device</span>
+        </button>}
+        <canvas ref={cv} onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp} onPointerLeave={e => e.pointerType === 'mouse' && !drag.current && hideRing()}
+          className="absolute inset-3 m-auto max-w-[calc(100%-1.5rem)] max-h-[calc(100%-1.5rem)]"
+          style={{ touchAction: 'none', cursor: tool ? 'none' : view.z > 1 ? 'grab' : 'default', visibility: has ? 'visible' : 'hidden', transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})`, willChange: 'transform' }} />
+        <div ref={ringEl} data-testid="brush-ring" className="pointer-events-none absolute rounded-full border-[1.5px] border-white shadow-[0_0_0_1px_rgba(0,0,0,.35)]" style={{ display: 'none' }} />
+        {toast && <div role="status" className="absolute top-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-full bg-[#1c1c1e]/95 text-[12px] max-w-[90%] text-center fade-in">{toast}</div>}
+        {has && view.z > 1 && <button onClick={() => applyView({ z: 1, x: 0, y: 0 })} className="press absolute top-3 right-3 px-3 py-1.5 rounded-full text-[12px] bg-[#1c1c1e]/95 fade-in">{view.z.toFixed(1)}× · Fit</button>}
+        {has && <button aria-label="Hold to compare" onContextMenu={e => e.preventDefault()}
+          onPointerDown={() => setCompare(true)} onPointerUp={() => setCompare(false)} onPointerLeave={() => setCompare(false)} onPointerCancel={() => setCompare(false)}
+          className={`press absolute bottom-3 right-3 w-10 h-10 rounded-full grid place-items-center ${compare ? 'bg-white text-black' : 'bg-[#1c1c1e]/90'}`} style={{ touchAction: 'none' }}><Icon name="compare" size={20} /></button>}
+        {restoring && <div className="absolute inset-0 grid place-items-center bg-black/60 text-[13px] fade-in">Restoring…</div>}
+      </main>
+
+      {/* video transport */}
+      {has && mode === 'video' && <div className="shrink-0 flex items-center gap-3 px-4 h-11">
+        <button aria-label="Play/Pause" onClick={togglePlay} className="press w-8 h-8 grid place-items-center"><Icon name={playing ? 'pause' : 'play'} size={18} /></button>
+        <input aria-label="Seek" type="range" className="hs flex-1" min={trim[0]} max={trim[1]} step=".01" value={Math.min(Math.max(vt, trim[0]), trim[1])}
+          style={{ '--a': '0%', '--b': `${(Math.min(Math.max(vt, trim[0]), trim[1]) - trim[0]) / Math.max(.01, trim[1] - trim[0]) * 100}%` }}
+          onChange={e => { vid.current.currentTime = +e.target.value; setVt(+e.target.value) }} />
+        <span className="text-[11px] text-[#8e8e93] tabular-nums">{fmt(vt)} / {fmt(vd)}</span>
+      </div>}
+
+      {/* bottom drawer */}
+      <footer className="shrink-0 bg-black" style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}>
+        {has && !cat && <nav aria-label="Tools" className="flex overflow-x-auto no-scrollbar px-2 py-3 gap-1 justify-start sm:justify-center fade-in">
+          {cats.map(([k, l, ic]) => <button key={k} aria-label={l} onClick={() => openCat(k)} className="press shrink-0 w-[68px] flex flex-col items-center gap-1.5 text-[#d1d1d6]">
+            <Icon name={ic} size={24} /><span className="text-[11px]">{l}</span></button>)}
+        </nav>}
+        {has && cat && <div key={cat} className="sheet-in max-w-2xl mx-auto">
+          {cat === 'reshape' && <div className="flex justify-end px-4 pt-1">
+            <button role="switch" aria-checked={protectOn} aria-label="Protect background" disabled={!segOK || mode !== 'photo'} onClick={() => edit(q => ({ ...q, protect: !q.protect }))}
+              className="press flex items-center gap-2 text-[12px] text-[#d1d1d6] disabled:opacity-35">
+              <Icon name="shield" size={16} />{mode !== 'photo' ? 'Protect background (photos)' : !segOK ? 'Protect background…' : 'Protect background'}
+              <span className={`w-8 h-[18px] rounded-full p-0.5 transition-colors ${protectOn ? 'bg-white' : 'bg-[#3a3a3c]'}`}><span className={`block w-3.5 h-3.5 rounded-full transition-transform ${protectOn ? 'translate-x-3.5 bg-black' : 'bg-white'}`} /></span>
+            </button>
+          </div>}
+          <div className="px-5 pt-2 min-h-[52px]">{controls()}</div>
+          <div className="flex overflow-x-auto no-scrollbar gap-1 px-3 pt-1 pb-2">{items()}</div>
+          {cat === 'reshape' && liqMode && <div className="flex justify-center pb-1"><button onClick={resetLiq} className="press text-[12px] text-[#8e8e93] px-3 py-1">Reset liquify</button></div>}
+          <div className="flex items-center h-12 px-2 border-t border-[#1c1c1e]">
+            <IconBtn icon="close" label="Cancel" onClick={() => closeCat(false)} />
+            <span className="flex-1 text-center text-[14px] font-medium">{catTitle}</span>
+            <IconBtn icon="check" label="Apply" onClick={() => closeCat(true)} />
+          </div>
+        </div>}
+      </footer>
+
+      {/* save sheet */}
+      {sheet && <div className="fixed inset-0 z-20 bg-black/50 fade-in" onClick={() => setSheet(false)}>
+        <div className="absolute bottom-0 inset-x-0 bg-[#1c1c1e] rounded-t-2xl p-2 sheet-in max-w-lg mx-auto" style={{ paddingBottom: 'calc(env(safe-area-inset-bottom) + 8px)' }} onClick={e => e.stopPropagation()}>
+          <div className="w-9 h-1 rounded-full bg-[#48484a] mx-auto mb-2" />
+          {mode === 'photo' && <>
+            <SheetBtn onClick={() => save('image/jpeg')} title="Save photo" sub="JPEG · best for sharing" />
+            <SheetBtn onClick={() => save('image/png')} title="Save as PNG" sub="Highest quality · bigger file" />
+            {p.mot > 0 && <SheetBtn onClick={exportClip} title="Export motion clip" sub={`${dur}s video with the ${MOTIONS.find(m => m[2] === p.mot)[1]} effect`} />}
+          </>}
+          {mode === 'video' && <SheetBtn onClick={exportClip} title="Export video" sub="Plays through once while recording" />}
+          <SheetBtn onClick={() => setSheet(false)} title="Cancel" />
+        </div>
+      </div>}
     </div>
   )
 }
+const Hint = ({ children }) => <div className="h-11 flex items-center text-[12px] text-[#8e8e93]">{children}</div>
+const SheetBtn = ({ title, sub, onClick }) => (
+  <button onClick={onClick} className="press w-full text-left px-4 py-3 rounded-xl hover:bg-white/5">
+    <div className="text-[15px]">{title}</div>{sub && <div className="text-[12px] text-[#8e8e93]">{sub}</div>}
+  </button>
+)
