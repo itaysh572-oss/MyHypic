@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createRenderer, zeroField, cropSnap, pasteSnap, dispPx } from './gl'
-import { loadLandmarker, loadSegmenter, loadPose, mainPose, segMasks, buildMask, buildOps, byFaceSize, small, NO_OPS } from './face'
-import { bodyOps, BODY_DEFAULT, NO_BODY } from './body'
+import { loadLandmarker, loadSegmenter, loadPose, mainPose, segMasks, buildMask, byFaceSize, small } from './face'
+import { buildField, FACE_DEFAULT, BODY_DEFAULT } from './warp'
 import { interpret } from './ai'
-import { COLOR_DEFAULT, PORTRAIT_DEFAULT, SHAPE_DEFAULT } from './presets'
+import { COLOR_DEFAULT, PORTRAIT_DEFAULT } from './presets'
 import { LOOKS, COLOR_KEYS, applyLooks } from './studio'
 import { Icon } from './icons'
 
@@ -26,13 +26,14 @@ const BODY = [['muscle', 'Muscle', 'muscle'], ['arms', 'Arms', 'muscle'], ['armL
 const BODY_HINT = { muscle: 'Bigger arms, shoulders and chest together', arms: 'Thicker arms along the bone', armLen: 'Stretch both arms', shoulders: 'Wider shoulders', chest: 'Bigger chest', waist: 'Right = slimmer waist', hips: 'Right = slimmer hips', legs: 'Longer legs', slim: 'Slimmer arms, waist, hips and thighs', head: 'Bigger or smaller head' }
 const BG = [['bgBlur', 'Blur', 'bg'], ['bgBW', 'B&W', 'contrast'], ['bgDim', 'Darken', 'shadows']]
 const AI_SUGGEST = ['Make my arms bigger', 'Wider shoulders and slimmer waist', 'Remove body hair', 'Smooth my skin', 'Blur the background', 'Golden hour vibe', 'Make me taller', 'Stretch out my arms']
-const FACE = [['slim', 'Slim face', 'slim'], ['eyes', 'Eyes', 'eyes'], ['nose', 'Nose', 'nose'], ['lips', 'Lips', 'lips'], ['smile', 'Smile', 'smile']]
+const FACE = [['slim', 'Slim face', 'slim'], ['jaw', 'V-line', 'slim'], ['chin', 'Chin', 'smile'], ['forehead', 'Forehead', 'head'], ['eyes', 'Eyes', 'eyes'], ['eyeDist', 'Eye distance', 'eyes'], ['nose', 'Nose', 'nose'], ['noseLen', 'Nose length', 'nose'], ['lips', 'Lips', 'lips'], ['mouth', 'Mouth', 'lips'], ['smile', 'Smile', 'smile']]
+const FACE_HINT = { slim: 'Right = slimmer cheeks and jaw', jaw: 'Right = narrower lower jaw (V-line)', chin: 'Right = longer chin', forehead: 'Right = taller forehead', eyes: 'Right = bigger eyes', eyeDist: 'Right = eyes further apart', nose: 'Right = slimmer nose', noseLen: 'Right = longer nose', lips: 'Right = fuller lips', mouth: 'Right = wider mouth', smile: 'Right = lift the corners of the mouth' }
 const CATS = [['ai', 'AI', 'ai'], ['body', 'Body', 'body'], ['reshape', 'Reshape', 'reshape'], ['face', 'Face', 'slim'], ['retouch', 'Retouch', 'retouch'], ['filters', 'Filters', 'filters'], ['adjust', 'Adjust', 'adjust'], ['background', 'Background', 'bg'], ['hair', 'Hair', 'hair'], ['crop', 'Crop', 'crop'], ['motion', 'Motion', 'motion'], ['video', 'Video', 'video']]
 const DEFAULT_ITEM = { ai: null, body: 'muscle', face: 'slim', filters: null, adjust: 'exposure', retouch: 'smooth', reshape: 'push', background: 'bgBlur', hair: null, crop: 'original', motion: 'none', video: 'trimStart' }
 const rgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) / 255)
 const fmt = t => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`
 const ZERO = Object.fromEntries(COLOR_KEYS.map(k => [k, 0]))
-const PARAMS0 = { adj: { ...COLOR_DEFAULT, ...PORTRAIT_DEFAULT }, shape: SHAPE_DEFAULT, body: BODY_DEFAULT, ratio: 'original', rot: 0, hairHex: '#7b4dff', hairAmt: 0, look: null, lookAmt: 1, mot: 0, motAmt: 1, protect: true }
+const PARAMS0 = { adj: { ...COLOR_DEFAULT, ...PORTRAIT_DEFAULT }, shape: FACE_DEFAULT, body: BODY_DEFAULT, ratio: 'original', rot: 0, hairHex: '#7b4dff', hairAmt: 0, look: null, lookAmt: 1, mot: 0, motAmt: 1, protect: true }
 
 // ---------- small UI pieces ----------
 function HSlider({ label, value, min, max, step = .01, onChange, onCommit, show = v => Math.round(v * 100), bipolar, caption }) {
@@ -72,7 +73,7 @@ export default function App() {
   const cv = useRef(), rend = useRef(), base = useRef(), lm = useRef(), drag = useRef(false), fileIn = useRef()
   const vid = useRef(null), vsrc = useRef(null), vlmk = useRef(null), lmkP = useRef(), segP = useRef(), dirty = useRef(true), exp = useRef(null), t0 = useRef(0), n = useRef(0), trk = useRef(null), fr = useRef(0), mainEl = useRef(), last = useRef(), st = useRef({})
   const ringEl = useRef(), hist = useRef([]), redo = useRef([]), cur = useRef(null), tick = useRef(0), ptrs = useRef(new Map()), gest = useRef(null), viewRef = useRef({ z: 1, x: 0, y: 0 }), maskC = useRef(null), segC = useRef(null), field = useRef(null), ringT = useRef(0)
-  const poseRef = useRef(null), poseL = useRef(null), poseFor = useRef(-1), frzC = useRef(null), imgVer = useRef(0), preKey = useRef(''), bodyMemo = useRef({ k: '', v: NO_BODY }), stats = useRef(null), boxSize = useRef([0, 0]), aiLast = useRef([]), aiIn = useRef()
+  const poseRef = useRef(null), poseL = useRef(null), poseFor = useRef(-1), frzC = useRef(null), imgVer = useRef(0), preKey = useRef(''), fieldKey = useRef(''), facesRef = useRef([]), faceVer = useRef(0), stats = useRef(null), boxSize = useRef([0, 0]), aiLast = useRef([]), aiIn = useRef()
   const vmaskC = useRef(null), healC = useRef(null), seq = useRef(0), session = useRef(null), committed = useRef(PARAMS0), pRef = useRef(PARAMS0), pendingCommit = useRef(false), loadId = useRef(0)
   // ---------- state ----------
   const [p, setP] = useState(PARAMS0)
@@ -107,7 +108,7 @@ export default function App() {
         if (field.current) rend.current.liqRestore(field.current)
         rend.current.setMask(maskC.current); rend.current.setHair(segC.current); if (frzC.current) rend.current.setFreeze(frzC.current)
       }
-      preKey.current = ''; setRestoring(false); dirty.current = true
+      preKey.current = ''; fieldKey.current = ''; setRestoring(false); dirty.current = true // rebuild skin layers and the reshape field too
     }
     c.addEventListener('webglcontextlost', onLost); c.addEventListener('webglcontextrestored', onRestored)
     const onWheel = e => {
@@ -156,7 +157,7 @@ export default function App() {
     if (!need || !vlmk.current) { lm.current = null; return }
     try {
       const f = vlmk.current.detectForVideo(small(v, 512), performance.now()).faceLandmarks[0]
-      if (f) { lm.current = f; vmaskC.current = buildMask(f, v.videoWidth, v.videoHeight, vmaskC.current || undefined); setMaskC(vmaskC.current) }
+      if (f) { lm.current = f; facesRef.current = [f]; faceVer.current++; vmaskC.current = buildMask(f, v.videoWidth, v.videoHeight, vmaskC.current || undefined); setMaskC(vmaskC.current) }
     } catch { /* skip this frame */ }
   }
   // one frame: refresh the skin / hair-removal layers if needed, build the warps, draw at screen resolution (or full size for export)
@@ -171,9 +172,12 @@ export default function App() {
         preKey.current = key
       }
     }
-    const ops = lm.current ? buildOps(lm.current, w / h, S.shape) : NO_OPS
-    const bk = poseRef.current && JSON.stringify(S.body) + w + h
-    if (bodyMemo.current.k !== bk) bodyMemo.current = { k: bk, v: poseRef.current ? bodyOps(poseRef.current, w / h, S.body) : NO_BODY }
+    // face + body reshape: one smooth field, rebuilt only when a slider / detection changes
+    const fk = `${JSON.stringify(S.shape)}|${JSON.stringify(S.body)}|${imgVer.current}|${faceVer.current}|${poseFor.current}|${!!segC.current}|${w}x${h}`
+    if (fk !== fieldKey.current) {
+      fieldKey.current = fk
+      R.setShape(buildField({ aspect: w / h, faces: facesRef.current, shape: S.shape, pose: poseRef.current, body: S.body, mask: segC.current?.person }))
+    }
     const aspect = RATIOS[S.ratio], [cw, ch] = R.cropOf(aspect, S.rot)
     // size the canvas on screen ourselves, and draw only as many pixels as the screen shows (x zoom), never more than the photo has
     const [bw, bh] = boxSize.current, fit = Math.min((bw - 24) / cw, (bh - 24) / ch, 1e9)
@@ -182,7 +186,7 @@ export default function App() {
     const sc = scale ?? Math.min(1, dispW * dpr * zq / cw)
     const c = cv.current
     if (c.style.width !== dispW + 'px') { c.style.width = dispW + 'px'; c.style.height = dispH + 'px' }
-    R.draw({ adj: S.adj, ops, body: bodyMemo.current.v, aspect, rot: S.rot, compare: S.compare, hair: S.hair, protect: S.protect, showFreeze: S.showFreeze, scale: sc, mot: { id: S.mot, amt: S.motAmt, t } })
+    R.draw({ adj: S.adj, aspect, rot: S.rot, compare: S.compare, hair: S.hair, protect: S.protect, showFreeze: S.showFreeze, scale: sc, mot: { id: S.mot, amt: S.motAmt, t } })
   }
   const srcWH = () => st.current.mode === 'video'
     ? (vsrc.current ? [vsrc.current.width, vsrc.current.height] : [vid.current.videoWidth, vid.current.videoHeight])
@@ -205,7 +209,7 @@ export default function App() {
     const b = document.createElement('canvas'); b.width = Math.round(im.naturalWidth * k); b.height = Math.round(im.naturalHeight * k)
     b.getContext('2d', { willReadFrequently: true }).drawImage(im, 0, 0, b.width, b.height); im.src = ''
     if (base.current && base.current !== b) { base.current.width = base.current.height = 0 } // free the previous photo right away (iOS counts canvas memory)
-    base.current = b; lm.current = null; vsrc.current = null; poseRef.current = null; poseFor.current = -1; setPoseOK(null); frzC.current = null; rend.current.setFreeze(null); imgVer.current++; setSegOK(false); setFaceOK(false); setThumbs({}); setAiLog([]); aiLast.current = []
+    base.current = b; lm.current = null; facesRef.current = []; vsrc.current = null; poseRef.current = null; poseFor.current = -1; setPoseOK(null); frzC.current = null; rend.current.setFreeze(null); imgVer.current++; setSegOK(false); setFaceOK(false); setThumbs({}); setAiLog([]); aiLast.current = []
     stats.current = photoStats(b)
     rend.current.setImage(b); rend.current.setOriginal(b); freshEdit(); setMaskC(null); setSegC(null); setMode('photo'); setHas(true); setCat(null)
     setToast('Detecting face…')
@@ -214,6 +218,7 @@ export default function App() {
     if (id !== loadId.current) return
     let faces = []
     try { faces = byFaceSize(L?.detect(small(b)).faceLandmarks) } catch { /* detector failed: face tools stay off */ }
+    facesRef.current = faces; faceVer.current++
     if (faces.length) { lm.current = faces[0]; maskC.current = buildMask(faces, b.width, b.height, maskC.current || undefined); rend.current.setMask(maskC.current); setFaceOK(true); setToast(faces.length > 1 ? `${faces.length} faces found` : '') }
     else setToast(L ? 'No face found — face tools are off' : '')
     makeThumbs(b)
@@ -228,7 +233,7 @@ export default function App() {
     const v = vid.current; v.pause(); v.src = URL.createObjectURL(f); v.muted = muted
     await new Promise((res, rej) => { v.onloadeddata = res; v.onerror = () => rej(new Error('this video format is not supported')) })
     if (!isFinite(v.duration)) { v.currentTime = 1e101; await new Promise(r => (v.ontimeupdate = r)); v.ontimeupdate = null }
-    v.currentTime = 0; lm.current = null; poseRef.current = null; setPoseOK(null); frzC.current = null; rend.current.setFreeze(null); imgVer.current++; setSegOK(false); setFaceOK(false); setAiLog([])
+    v.currentTime = 0; lm.current = null; facesRef.current = []; poseRef.current = null; setPoseOK(null); frzC.current = null; rend.current.setFreeze(null); imgVer.current++; setSegOK(false); setFaceOK(false); setAiLog([])
     const k = Math.min(1, VIDEO_SIDE / Math.max(v.videoWidth, v.videoHeight))
     if (k < 1) { const c = document.createElement('canvas'); c.width = Math.round(v.videoWidth * k); c.height = Math.round(v.videoHeight * k); c.getContext('2d').drawImage(v, 0, 0, c.width, c.height); vsrc.current = c } else vsrc.current = null
     if (base.current) { base.current.width = base.current.height = 0 }
@@ -271,7 +276,7 @@ export default function App() {
       const oc = document.createElement('canvas'), r = createRenderer(oc), out = {}
       r.setImage(sm)
       for (const l of [{ id: 'none' }, ...LOOKS]) {
-        r.draw({ adj: l.id === 'none' ? ZERO : applyLooks(ZERO, [{ id: l.id, weight: 1 }], 1), ops: NO_OPS, aspect: 1, rot: 0 })
+        r.draw({ adj: l.id === 'none' ? ZERO : applyLooks(ZERO, [{ id: l.id, weight: 1 }], 1), aspect: 1, rot: 0 })
         out[l.id] = oc.toDataURL('image/jpeg', .8)
       }
       r.dispose(); oc.width = oc.height = 0; sm.width = sm.height = 0
@@ -442,7 +447,8 @@ export default function App() {
     drag.current = false; cancelAnimationFrame(tick.current); rend.current.pushEnd()
     const c = cur.current; cur.current = null
     if (c.t === 'liq') {
-      const box = rend.current.liqBox(); if (!box) return
+      let box = rend.current.liqBox(); if (!box) return
+      if (c.mode !== 'restore') { rend.current.liqRelax(box, rad('liq'), 2, .55); const b2 = rend.current.liqBox(); if (b2) box = [Math.min(box[0], b2[0]), Math.min(box[1], b2[1]), Math.max(box[2], b2[2]), Math.max(box[3], b2[3])] }
       const before = cropSnap(field.current, box), after = rend.current.liqSnapshot(box)
       pasteSnap(field.current, after); pushHist({ t: 'liq', before, after })
     } else if (c.before.length) {
@@ -591,7 +597,7 @@ export default function App() {
       if (!poseOK) return <Hint>No body found — the shoulders need to be in the photo</Hint>
       return <>{S(BODY.find(x => x[0] === item)[1], p.body[item], v => live(q => ({ ...q, body: { ...q.body, [item]: v } })), { min: -1, max: 1, bipolar: true })}<div className="text-[11px] text-[#8e8e93] -mt-1 pb-1">{BODY_HINT[item]}</div></>
     }
-    if (cat === 'face') return faceOK ? S(FACE.find(x => x[0] === item)[1], p.shape[item], v => live(q => ({ ...q, shape: { ...q.shape, [item]: v } })), { min: -1, max: 1, bipolar: true }) : <Hint>No face found in this {mode}</Hint>
+    if (cat === 'face') return faceOK ? <>{S(FACE.find(x => x[0] === item)[1], p.shape[item], v => live(q => ({ ...q, shape: { ...q.shape, [item]: v } })), { min: -1, max: 1, bipolar: true })}<div className="text-[11px] text-[#8e8e93] -mt-1 pb-1">{FACE_HINT[item]}{facesRef.current.length > 1 ? ` · all ${facesRef.current.length} faces` : ''}</div></> : <Hint>No face found in this {mode}</Hint>
     if (cat === 'background') return !segOK ? <Hint>{mode === 'photo' ? 'Finding the person…' : 'Background tools work on photos'}</Hint> : S(BG.find(x => x[0] === item)[1], p.adj[item], A(item).set, { min: 0, max: 1 })
     if (cat === 'reshape') {
       if (frzMode) return <>{S('Size', lsize, setLsize, { min: 10, max: 200, step: 1, show: v => Math.round(v / 2), caption: 'Size' })}<div className="text-[11px] text-[#8e8e93] -mt-1 pb-1">{item === 'protect' ? 'Paint over things that must not move (door frames, mirrors, other people)' : 'Paint to remove protection'}</div></>

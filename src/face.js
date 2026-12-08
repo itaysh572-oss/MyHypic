@@ -75,7 +75,7 @@ export function segMasks(seg, src) {
   const pg = guided(I, person, w, h, pr, 2e-3), hb = guided(I, hair, w, h, pr, 2e-3), bb = guided(I, body, w, h, pr, 2e-3)
   const out = gg.createImageData(w, h)
   for (let i = 0; i < I.length; i++) { out.data[i * 4] = hb[i] * 255; out.data[i * 4 + 1] = Math.min(1, pg[i] * 1.25) * 255; out.data[i * 4 + 2] = bb[i] * 255; out.data[i * 4 + 3] = 255 }
-  gg.putImageData(out, 0, 0); return gc
+  gg.putImageData(out, 0, 0); gc.person = { w, h, d: pg }; return gc
 }
 
 const OVAL = [10,338,297,332,284,251,389,356,454,323,361,288,397,365,379,378,400,377,152,148,176,149,150,136,172,58,132,93,234,127,162,21,54,103,67,109]
@@ -95,14 +95,23 @@ export function buildMask(faces, W, H, c = document.createElement('canvas')) {
   g.fillStyle = '#000'; g.fillRect(0, 0, mw, mh)
   let lm
   const path = ids => { g.beginPath(); ids.forEach((i, n) => { const x = lm[i].x * mw, y = lm[i].y * mh; n ? g.lineTo(x, y) : g.moveTo(x, y) }); g.closePath() }
-  g.filter = `blur(${Math.max(1, mw / 200)}px)` // ignored on Safari: mask just gets hard edges
   const list = faces || []
   g.globalCompositeOperation = 'source-over'; g.fillStyle = '#f00'; for (lm of list) { path(OVAL); g.fill() }
   g.globalCompositeOperation = 'multiply'; g.fillStyle = '#0ff'
   for (lm of list) for (const ids of [LE, RE, LB, RB, LIPO]) { path(ids); g.fill() }
   g.globalCompositeOperation = 'lighter'
   for (lm of list) { g.fillStyle = '#0f0'; path(LIPI); g.fill(); g.fillStyle = '#00f'; path(LE); g.fill(); path(RE); g.fill() }
-  g.globalCompositeOperation = 'source-over'; g.filter = 'none'
+  g.globalCompositeOperation = 'source-over'
+  // feather every channel by hand (Safari ignores canvas filters): soft edges = no visible smoothing borders
+  if (list.length) {
+    const im = g.getImageData(0, 0, mw, mh), d = im.data, n = mw * mh, r = Math.max(2, Math.round(mw / 220))
+    for (let ch = 0; ch < 3; ch++) {
+      let a = new Float32Array(n); for (let i = 0; i < n; i++) a[i] = d[i * 4 + ch] / 255
+      a = boxMean(boxMean(a, mw, mh, r), mw, mh, r)
+      for (let i = 0; i < n; i++) d[i * 4 + ch] = a[i] * 255
+    }
+    g.putImageData(im, 0, 0)
+  }
   return c
 }
 

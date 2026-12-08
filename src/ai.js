@@ -37,7 +37,13 @@ const T = [
   { id: 'teeth', path: 'adj.teeth', keys: /\bteeth|tooth\b/, label: 'Teeth', need: 'face', min: 0 },
   { id: 'lips', path: 'shape.lips', keys: /\b(lips?|mouth)\b/, label: 'Lips', need: 'face', natural: /\b(full(?:er)?|bigger|plump(?:er)?|thicker|larger)\b/ },
   { id: 'smile', path: 'shape.smile', keys: /\b(smile|smiling|happier|happy)\b/, label: 'Smile', need: 'face', neg: /\b(frown|sad|less)\b/ },
-  { id: 'faceSlim', path: 'shape.slim', keys: /\b(face|jaw|jawline|cheeks?|chin|v-?line|v-?shape)\b/, label: 'Slim face', need: 'face', natural: /\b(slim(?:mer)?|thin(?:ner)?|smaller|narrow(?:er)?|v-?line|v-?shape|sharp(?:er)?|defined|chisel(?:ed|led)?|snatch(?:ed)?|contour)\b/, neg: /\b(wider|fuller|rounder|bigger|chubb\w*)\b/ },
+  { id: 'jaw', path: 'shape.jaw', keys: /\b(jaw|jawline|v-?line|v-?shape)\b/, label: 'V-line', need: 'face', natural: /\b(slim(?:mer)?|thin(?:ner)?|smaller|narrow(?:er)?|v-?line|v-?shape|sharp(?:er)?|defined|chisel(?:ed|led)?|snatch(?:ed)?|contour)\b/, neg: /\b(wider|fuller|rounder|bigger|square)\b/ },
+  { id: 'chin', path: 'shape.chin', keys: /\bchin\b/, label: 'Chin', need: 'face', natural: /\b(longer|bigger|pointier|pointy)\b/, neg: /\b(shorter|smaller)\b/ },
+  { id: 'forehead', path: 'shape.forehead', keys: /\bforehead\b/, label: 'Forehead', need: 'face', natural: /\b(taller|bigger|higher|larger)\b/, neg: /\b(smaller|shorter|lower)\b/ },
+  { id: 'eyeDist', path: 'shape.eyeDist', keys: /\beyes?\b.*\b(apart|distance|spacing|closer|wider set)\b|\b(wider set|closer)\b.*\beyes\b/, label: 'Eye distance', need: 'face', natural: /\b(apart|wider)\b/, neg: /\bcloser\b/ },
+  { id: 'noseLen', path: 'shape.noseLen', keys: /\bnose\b.*\b(longer|shorter|length)\b|\b(longer|shorter)\b.*\bnose\b/, label: 'Nose length', need: 'face', natural: /\blonger\b/, neg: /\bshorter\b/ },
+  { id: 'mouth', path: 'shape.mouth', keys: /\bmouth\b.*\b(wider|narrower|smaller|bigger)\b|\b(wider|narrower)\b.*\bmouth\b/, label: 'Mouth', need: 'face', natural: /\b(wider|bigger)\b/, neg: /\b(narrower|smaller)\b/ },
+  { id: 'faceSlim', path: 'shape.slim', keys: /\b(face|cheeks?)\b/, label: 'Slim face', need: 'face', natural: /\b(slim(?:mer)?|thin(?:ner)?|smaller|narrow(?:er)?|v-?line|v-?shape|sharp(?:er)?|defined|chisel(?:ed|led)?|snatch(?:ed)?|contour)\b/, neg: /\b(wider|fuller|rounder|bigger|chubb\w*)\b/ },
   // ---- retouch ----
   { id: 'hairRemove', path: 'adj.hairRemove', keys: /\b(body hair|arm hair|chest hair|leg hair|back hair|beard|stubble|mustache|moustache|facial hair|five o'?clock|unibrow|shave|shaved|hairless|hair remov\w*)\b/, label: 'Hair removal', min: 0, removal: true },
   { id: 'smooth', path: 'adj.smooth', keys: /\b(skin|smooth(?:er)?|airbrush\w*|acne|pimples?|blemish(?:es)?|spots|wrinkles?|flawless|pores|complexion)\b/, label: 'Smooth skin', min: 0, removalIf: /\b(acne|pimples?|blemish(?:es)?|spots|wrinkles?|pores)\b/ },
@@ -180,6 +186,9 @@ export function interpret(text, params, ctx = {}) {
       .filter((tg, _, all) => !(tg.id === 'exposure' && all.some(x => ['eyesBright', 'teeth', 'shadows', 'highlights', 'bgDim'].includes(x.id))))
       .filter(tg => !(tg.id === 'bgBlur' && !isBg && !/\b(portrait mode|bokeh)\b/.test(c)))
       .filter((tg, _, all) => !(tg.id === 'smile' && all.some(x => x.id === 'teeth')))
+      .filter((tg, _, all) => !(tg.id === 'eyes' && all.some(x => x.id === 'eyeDist')))
+      .filter((tg, _, all) => !(tg.id === 'nose' && all.some(x => x.id === 'noseLen')))
+      .filter((tg, _, all) => !(tg.id === 'lips' && all.some(x => x.id === 'mouth')))
     if (matched.length) { for (const tg of matched) apply(tg, valueFor(tg, c, hint)); continue }
     // whole-body requests
     if (MUSCLE.test(c) && /\b(me|my body|myself|i|physique|body|look)\b|^\s*(make )?(it )?(bigger|buff|jacked|swole|muscular)/.test(c)) {
