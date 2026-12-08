@@ -18,8 +18,8 @@ const RATIOS = { original: 0, '1:1': 1, '4:5': 0.8, '3:4': 0.75, '9:16': 9 / 16,
 const HAIR = [['Black', '#1a1a1a'], ['Brown', '#4b2e1e'], ['Chestnut', '#8b5a2b'], ['Honey', '#d4a76a'], ['Platinum', '#f2e1b3'], ['Red', '#b3261e'], ['Pink', '#e8559a'], ['Violet', '#7b4dff'], ['Blue', '#2e7bff'], ['Mint', '#25c9a5']]
 const MOTIONS = [['none', 'None', 0], ['zoomin', 'Zoom in', 1], ['zoomout', 'Zoom out', 2], ['pan', 'Pan', 3], ['shake', 'Shake', 4], ['pulse', 'Pulse', 5], ['glitch', 'Glitch', 6]]
 const ADJUST = [['exposure', 'Brightness', 'sun'], ['contrast', 'Contrast', 'contrast'], ['saturation', 'Saturation', 'drop'], ['vibrance', 'Vibrance', 'vibrance'], ['warmth', 'Warmth', 'temp'], ['tint', 'Tint', 'tint'], ['highlights', 'Highlights', 'highlights'], ['shadows', 'Shadows', 'shadows'], ['fade', 'Fade', 'fade'], ['sharpen', 'Sharpen', 'sharpen'], ['vignette', 'Vignette', 'vignette'], ['grain', 'Grain', 'grain']]
-const UNIPOLAR = new Set(['fade', 'sharpen', 'vignette', 'grain', 'smooth', 'teeth', 'eyesBright', 'hairRemove', 'bgBlur', 'bgBW', 'bgDim'])
-const RETOUCH = [['auto', 'Auto', 'auto'], ['smooth', 'Smooth', 'smooth'], ['hairRemove', 'Hair remover', 'razor'], ['heal', 'Blemish', 'heal'], ['teeth', 'Teeth', 'teeth'], ['eyesBright', 'Bright eyes', 'eyes']]
+const UNIPOLAR = new Set(['fade', 'sharpen', 'vignette', 'grain', 'smooth', 'smoothBody', 'teeth', 'eyesBright', 'hairRemove', 'bgBlur', 'bgBW', 'bgDim'])
+const RETOUCH = [['auto', 'Auto', 'auto'], ['smooth', 'Smooth face', 'smooth'], ['smoothBody', 'Smooth body', 'body'], ['hairRemove', 'Hair remover', 'razor'], ['heal', 'Blemish', 'heal'], ['teeth', 'Teeth', 'teeth'], ['eyesBright', 'Bright eyes', 'eyes']]
 const LIQUIFY = [['push', 'Push', 'push'], ['bloat', 'Grow', 'bloat'], ['pucker', 'Shrink', 'pucker'], ['twirl', 'Twirl', 'twirl'], ['restore', 'Restore', 'restore']]
 const FREEZE = [['protect', 'Protect', 'freeze'], ['unprotect', 'Unprotect', 'unfreeze']]
 const BODY = [['muscle', 'Muscle', 'muscle'], ['arms', 'Arms', 'muscle'], ['armLen', 'Long arms', 'armlen'], ['shoulders', 'Shoulders', 'shoulders'], ['chest', 'Chest', 'chest'], ['waist', 'Waist', 'waist'], ['hips', 'Hips', 'hips'], ['legs', 'Long legs', 'legs'], ['slim', 'Slim', 'slim'], ['head', 'Head', 'head']]
@@ -73,14 +73,14 @@ export default function App() {
   const cv = useRef(), rend = useRef(), base = useRef(), lm = useRef(), drag = useRef(false), fileIn = useRef()
   const vid = useRef(null), vsrc = useRef(null), vlmk = useRef(null), lmkP = useRef(), segP = useRef(), dirty = useRef(true), exp = useRef(null), t0 = useRef(0), n = useRef(0), trk = useRef(null), fr = useRef(0), mainEl = useRef(), last = useRef(), st = useRef({})
   const ringEl = useRef(), hist = useRef([]), redo = useRef([]), cur = useRef(null), tick = useRef(0), ptrs = useRef(new Map()), gest = useRef(null), viewRef = useRef({ z: 1, x: 0, y: 0 }), maskC = useRef(null), segC = useRef(null), field = useRef(null), ringT = useRef(0)
-  const poseRef = useRef(null), poseL = useRef(null), poseFor = useRef(-1), frzC = useRef(null), imgVer = useRef(0), preKey = useRef(''), fieldKey = useRef(''), facesRef = useRef([]), faceVer = useRef(0), stats = useRef(null), boxSize = useRef([0, 0]), aiLast = useRef([]), aiIn = useRef()
+  const poseRef = useRef(null), poseL = useRef(null), poseFor = useRef(-1), frzC = useRef(null), imgVer = useRef(0), preKey = useRef(''), fieldKey = useRef(''), noiseLv = useRef(0), facesRef = useRef([]), faceVer = useRef(0), stats = useRef(null), boxSize = useRef([0, 0]), aiLast = useRef([]), aiIn = useRef()
   const vmaskC = useRef(null), healC = useRef(null), seq = useRef(0), session = useRef(null), committed = useRef(PARAMS0), pRef = useRef(PARAMS0), pendingCommit = useRef(false), loadId = useRef(0)
   // ---------- state ----------
   const [p, setP] = useState(PARAMS0)
   const [cat, setCat] = useState(null), [item, setItem] = useState(null), [mode, setMode] = useState('photo')
   const [compare, setCompare] = useState(false), [view, setView] = useState({ z: 1, x: 0, y: 0 }), [canUndo, setCanUndo] = useState([false, false])
   const [brush, setBrush] = useState(20), [lsize, setLsize] = useState(60), [lstr, setLstr] = useState(.8)
-  const [segOK, setSegOK] = useState(false), [faceOK, setFaceOK] = useState(false), [thumbs, setThumbs] = useState({}), [poseOK, setPoseOK] = useState(null), [aiLog, setAiLog] = useState([]), [aiText, setAiText] = useState(''), [aiBusy, setAiBusy] = useState(false), [aiN, setAiN] = useState(0)
+  const [segOK, setSegOK] = useState(false), [faceOK, setFaceOK] = useState(false), [thumbs, setThumbs] = useState({}), [poseOK, setPoseOK] = useState(null), [aiLog, setAiLog] = useState([]), [aiText, setAiText] = useState(''), [aiBusy, setAiBusy] = useState(false), [aiN, setAiN] = useState(0), [aiAsk, setAiAsk] = useState(null), [aiFollow, setAiFollow] = useState(null)
   const [animate, setAnimate] = useState(false), [dur, setDur] = useState(3)
   const [trim, setTrim] = useState([0, 1]), [speed, setSpeed] = useState(1), [muted, setMuted] = useState(false), [vt, setVt] = useState(0), [vd, setVd] = useState(0), [playing, setPlaying] = useState(false)
   const [toast, setToast] = useState(''), [has, setHas] = useState(false), [busy, setBusy] = useState(false), [sheet, setSheet] = useState(false), [restoring, setRestoring] = useState(false)
@@ -106,7 +106,7 @@ export default function App() {
       if (st.current.has) {
         rend.current.setImage(st.current.mode === 'video' ? (vsrc.current || vid.current) : base.current); if (st.current.mode !== 'video') rend.current.setOriginal(base.current); rend.current.liqInit()
         if (field.current) rend.current.liqRestore(field.current)
-        rend.current.setMask(maskC.current); rend.current.setHair(segC.current); if (frzC.current) rend.current.setFreeze(frzC.current)
+        rend.current.setMask(maskC.current); rend.current.setHair(segC.current); rend.current.setNoise(noiseLv.current); if (frzC.current) rend.current.setFreeze(frzC.current)
       }
       preKey.current = ''; fieldKey.current = ''; setRestoring(false); dirty.current = true // rebuild skin layers and the reshape field too
     }
@@ -163,7 +163,7 @@ export default function App() {
   // one frame: refresh the skin / hair-removal layers if needed, build the warps, draw at screen resolution (or full size for export)
   function drawFrame(scale, t = 0) {
     const S = st.current, R = rend.current, [w, h] = srcWH()
-    const needPre = S.adj.smooth > 0 || S.adj.hairRemove > 0
+    const needPre = S.adj.smooth > 0 || S.adj.smoothBody > 0 || S.adj.hairRemove > 0
     if (needPre) {
       const key = `${imgVer.current}|${S.adj.hairRemove > 0}|${S.mode === 'video' ? n.current : 0}`
       if (key !== preKey.current) {
@@ -209,8 +209,8 @@ export default function App() {
     const b = document.createElement('canvas'); b.width = Math.round(im.naturalWidth * k); b.height = Math.round(im.naturalHeight * k)
     b.getContext('2d', { willReadFrequently: true }).drawImage(im, 0, 0, b.width, b.height); im.src = ''
     if (base.current && base.current !== b) { base.current.width = base.current.height = 0 } // free the previous photo right away (iOS counts canvas memory)
-    base.current = b; lm.current = null; facesRef.current = []; vsrc.current = null; poseRef.current = null; poseFor.current = -1; setPoseOK(null); frzC.current = null; rend.current.setFreeze(null); imgVer.current++; setSegOK(false); setFaceOK(false); setThumbs({}); setAiLog([]); aiLast.current = []
-    stats.current = photoStats(b)
+    base.current = b; lm.current = null; facesRef.current = []; vsrc.current = null; poseRef.current = null; poseFor.current = -1; setPoseOK(null); frzC.current = null; rend.current.setFreeze(null); imgVer.current++; setSegOK(false); setFaceOK(false); setThumbs({}); setAiLog([]); setAiAsk(null); setAiFollow(null); aiLast.current = []
+    stats.current = photoStats(b); noiseLv.current = estimateNoise(b); rend.current.setNoise(noiseLv.current)
     rend.current.setImage(b); rend.current.setOriginal(b); freshEdit(); setMaskC(null); setSegC(null); setMode('photo'); setHas(true); setCat(null)
     setToast('Detecting face…')
     await new Promise(r => setTimeout(r, 30)) // let the photo appear first
@@ -237,7 +237,7 @@ export default function App() {
     const k = Math.min(1, VIDEO_SIDE / Math.max(v.videoWidth, v.videoHeight))
     if (k < 1) { const c = document.createElement('canvas'); c.width = Math.round(v.videoWidth * k); c.height = Math.round(v.videoHeight * k); c.getContext('2d').drawImage(v, 0, 0, c.width, c.height); vsrc.current = c } else vsrc.current = null
     if (base.current) { base.current.width = base.current.height = 0 }
-    rend.current.setImage(vsrc.current || v); rend.current.setOriginal(null); st.current.mode = 'video'; freshEdit(); setMaskC(null); setSegC(null)
+    rend.current.setImage(vsrc.current || v); rend.current.setOriginal(null); noiseLv.current = .008; rend.current.setNoise(.008); st.current.mode = 'video'; freshEdit(); setMaskC(null); setSegC(null)
     setVd(v.duration); setTrim([0, v.duration]); setVt(0); setMode('video'); setHas(true); setPlaying(false); setCat(null)
     setToast('Video loaded'); makeThumbs(vsrc.current || v)
     vlmk.current ??= await loadLandmarker('VIDEO').catch(() => null)
@@ -256,6 +256,15 @@ export default function App() {
       if (!pose) setToast('No body found — Body tools need a person with shoulders in view')
       return pose
     } catch { poseL.current = null; setPoseOK(false); setToast('Could not load the body model — check your connection'); return null }
+  }
+  // how grainy the photo naturally is (noise level), so edited areas can get the same grain back
+  function estimateNoise(src) {
+    const W = Math.min(320, src.width), H = Math.min(320, src.height), x0 = (src.width - W) >> 1, y0 = (src.height - H) >> 1
+    const d = src.getContext('2d', { willReadFrequently: true }).getImageData(x0, y0, W, H).data, L = new Float32Array(W * H), v = []
+    for (let i = 0; i < W * H; i++) L[i] = (d[i * 4] * .299 + d[i * 4 + 1] * .587 + d[i * 4 + 2] * .114) / 255
+    for (let y = 1; y < H - 1; y += 2) for (let x = 1; x < W - 1; x += 2) { const i = y * W + x; v.push(Math.abs(L[i] - (L[i - 1] + L[i + 1] + L[i - W] + L[i + W]) / 4)) }
+    v.sort((a, b) => a - b)
+    return Math.min(.05, Math.max(.003, v[v.length >> 1] * 1.4826 / 1.118))
   }
   // brightness / contrast stats of the photo, for one-tap Auto
   function photoStats(src) {
@@ -554,27 +563,47 @@ export default function App() {
   }
 
   // ---------- AI mode ----------
-  async function submitAI(text) {
-    const q = String(text || '').trim(); if (!q || aiBusy) return
-    setAiBusy(true); setAiText('')
+  // The assistant reads the request, says what it is doing while it works, then applies everything as one undoable step.
+  const sleep = ms => new Promise(r => setTimeout(r, ms))
+  const STEP = { body: 'Reshaping your body', shape: 'Adjusting your face', adj: 'Retouching and colour', look: 'Applying the filter', hairAmt: 'Colouring your hair', ratio: 'Cropping', rot: 'Straightening', mot: 'Adding motion' }
+  async function submitAI(text, opt) {
+    let q = String(text || '').trim(); if ((!q && !opt) || aiBusy) return
+    // a short typed answer to a question fills the question's template ("arms" -> "make my arms bigger")
+    if (!opt && aiAsk?.template && q.split(/\s+/).length <= 3 && !/\b(bigger|smaller|slim|more|less|remove)\b/i.test(q)) q = aiAsk.template.replace('{x}', q)
+    setAiBusy(true); setAiText(''); setAiAsk(null); setAiFollow(null)
+    const shown = opt?.label || q
+    const think = t => setAiLog(l => [...l.filter(x => !x.pending), { q: shown, a: t, pending: true }])
     try {
+      think('Thinking')
+      await sleep(450)
+      if (opt?.action === 'natural') { // dial strong edits back to a natural level
+        const cur = pRef.current; let np = cur
+        for (const path of opt.paths) { const [a, b] = path.split('.'); const v = cur[a][b]; np = { ...np, [a]: { ...np[a], [b]: Math.sign(v) * Math.min(Math.abs(v), .55) } } }
+        think('Keeping it natural'); await sleep(500); edit(() => np)
+        setAiLog(l => [...l.filter(x => !x.pending).slice(-5), { q: shown, a: 'Done — brought it back to a natural-looking level.' }]); setAiN(x => x + 1); setAiFollow([['A bit more', 'a bit more'], ['Undo that', 'undo']])
+        return
+      }
       let r = interpret(q, pRef.current, { hasFace: faceOK, hasSeg: segOK, auto: autoVals, last: aiLast.current })
       let reply = r.reply
-      if (r.action === 'undo') undoAct()
-      else if (r.action === 'reset') { commit(); if (field.current?.b.some((v, i) => (i % 4 === 0 || i % 4 === 2) ? v !== 128 : v !== 0)) resetLiq(); edit(() => ({ ...PARAMS0, protect: pRef.current.protect })) }
+      if (r.action === 'undo') { think('Undoing'); await sleep(350); undoAct() }
+      else if (r.action === 'reset') { think('Going back to the original'); await sleep(500); commit(); if (field.current?.b.some((v, i) => (i % 4 === 0 || i % 4 === 2) ? v !== 128 : v !== 0)) resetLiq(); edit(() => ({ ...PARAMS0, protect: pRef.current.protect })) }
       else {
         if (r.needsPose) {
           if (mode !== 'photo') { r = interpret(q, pRef.current, { hasFace: faceOK, hasSeg: segOK, auto: autoVals, last: aiLast.current, hasBody: false }); reply = r.reply.replace('no body found in this photo', 'body tools work on photos') }
           else {
-            if (poseFor.current !== imgVer.current) setAiLog(l => [...l, { q, a: 'Finding your body…', pending: true }])
+            think('Finding your body')
             const pose = await ensurePose()
-            setAiLog(l => l.filter(x => !x.pending))
             if (!pose) { r = interpret(q, pRef.current, { hasFace: faceOK, hasSeg: segOK, auto: autoVals, last: aiLast.current, hasBody: false }); reply = r.reply }
           }
         }
-        edit(() => r.params); aiLast.current = r.last
+        // say what is being changed, one step at a time, then apply it all at once (smooth and undoable)
+        const groups = [...new Set(r.changes.map(ch => STEP[(ch.path || '').split('.')[0]] || (/^Filter/.test(ch.label) ? STEP.look : /^Crop/.test(ch.label) ? STEP.ratio : /^Motion/.test(ch.label) ? STEP.mot : /^Hair colour/.test(ch.label) ? STEP.hairAmt : 'Applying')))]
+        for (const g of groups) { think(g); await sleep(Math.min(700, 300 + 120 * r.changes.length)) }
+        if (r.changes.length) { edit(() => r.params); aiLast.current = r.last }
       }
-      setAiLog(l => [...l.slice(-5), { q, a: reply }]); setAiN(x => x + 1)
+      setAiLog(l => [...l.filter(x => !x.pending).slice(-5), { q: shown, a: reply }]); setAiN(x => x + 1)
+      if (r.ask) setAiAsk({ template: r.ask.template, options: r.ask.options })
+      else if (r.followups) setAiFollow([...(r.strong ? [['Keep it natural', null, { action: 'natural', paths: r.strong, label: 'Keep it natural' }]] : []), ['A bit more', 'a bit more'], ['A bit less', 'a bit less'], ['Undo that', 'undo']])
     } finally { setAiBusy(false) }
   }
   // ---------- control panel for the open tool ----------
@@ -589,7 +618,8 @@ export default function App() {
       if (item === 'heal') return mode === 'photo' ? S('Brush size', brush, setBrush, { min: 5, max: 60, step: 1, show: v => Math.round(v) }) : <Hint>Blemish brush works on photos</Hint>
       if (item === 'auto') { const k = clampN(p.adj.smooth / .45, 0, 1); return S('Auto intensity', k, v => live(q => ({ ...q, adj: { ...q.adj, smooth: .45 * v, teeth: .35 * v, eyesBright: .3 * v, sharpen: .2 * v } })), { min: 0, max: 1 }) }
       if (item === 'hairRemove') { const a = A(item); return <>{S('Hair remover', a.value, a.set, { min: 0, max: 1 })}<div className="text-[11px] text-[#8e8e93] -mt-1 pb-1">Removes body hair and stubble on skin. Full beards get lighter, not erased.</div></> }
-      const a = A(item); return S(RETOUCH.find(x => x[0] === item)[1], a.value, a.set, { min: 0, max: 1 })
+      const a = A(item), hint = { smooth: 'Smooths the skin on every face — not the body', smoothBody: 'Smooths arms, chest, back and legs — not the face' }[item]
+      return <>{S(RETOUCH.find(x => x[0] === item)[1], a.value, a.set, { min: 0, max: 1 })}{hint && <div className="text-[11px] text-[#8e8e93] -mt-1 pb-1">{hint}</div>}</>
     }
     if (cat === 'body') {
       if (mode !== 'photo') return <Hint>Body tools work on photos</Hint>
@@ -633,7 +663,7 @@ export default function App() {
     if (cat === 'face') return FACE.map(([k, l, ic]) => <Tile key={k} id={k} label={l} icon={ic} active={item === k} disabled={!faceOK} dot={p.shape[k] !== 0} onClick={() => pick(k)} />)
     if (cat === 'background') return BG.map(([k, l, ic]) => <Tile key={k} id={k} label={l} icon={ic} active={item === k} disabled={!segOK} dot={p.adj[k] > 0} onClick={() => pick(k)} />)
     if (cat === 'adjust') return [<Tile key="auto" id="auto" label="Auto" icon="wand" active={item === 'auto'} onClick={() => { setItem('auto'); edit(q => ({ ...q, adj: { ...q.adj, ...autoVals() } })) }} />, ...ADJUST.map(([k, l, ic]) => <Tile key={k} id={k} label={l} icon={ic} active={item === k} dot={p.adj[k] !== 0} onClick={() => pick(k)} />)]
-    if (cat === 'retouch') return RETOUCH.map(([k, l, ic]) => <Tile key={k} id={k} label={l} icon={ic} active={item === k} disabled={(k === 'heal' && mode !== 'photo') || (k !== 'heal' && k !== 'hairRemove' && k !== 'smooth' && !faceOK) || (k === 'hairRemove' && !faceOK && !segOK)}
+    if (cat === 'retouch') return RETOUCH.map(([k, l, ic]) => <Tile key={k} id={k} label={l} icon={ic} active={item === k} disabled={(k === 'heal' && mode !== 'photo') || (k !== 'heal' && k !== 'hairRemove' && k !== 'smoothBody' && !faceOK) || (k === 'hairRemove' && !faceOK && !segOK) || (k === 'smoothBody' && !segOK)}
       dot={k === 'auto' ? false : k !== 'heal' && p.adj[k] > 0} onClick={() => pick(k, () => { if (k === 'auto' && !p.adj.smooth) edit(q => ({ ...q, adj: { ...q.adj, smooth: .45 * .7, teeth: .35 * .7, eyesBright: .3 * .7, sharpen: .2 * .7 } })) })} />)
     if (cat === 'reshape') return <>
       {LIQUIFY.map(([k, l, ic]) => <Tile key={k} id={k} label={l} icon={ic} active={item === k} onClick={() => pick(k)} />)}
@@ -664,7 +694,7 @@ export default function App() {
   const cats = CATS.filter(c => c[0] !== 'video' || mode === 'video')
 
   // test / debug hook (read-only helpers + a synchronous draw for timing)
-  if (typeof window !== 'undefined') window.__studio = { src: () => rend.current?.srcSize(), crop: () => rend.current?.lastCrop(), canvas: () => [cv.current.width, cv.current.height], draw: sc => { drawFrame(sc); dirty.current = true }, params: () => pRef.current, pose: () => poseRef.current }
+  if (typeof window !== 'undefined') window.__studio = { src: () => rend.current?.srcSize(), crop: () => rend.current?.lastCrop(), canvas: () => [cv.current.width, cv.current.height], draw: sc => { drawFrame(sc); dirty.current = true }, noise: v => { rend.current.setNoise(v ?? noiseLv.current); dirty.current = true }, params: () => pRef.current, pose: () => poseRef.current }
   // ---------- layout ----------
   return (
     <div className="h-full flex flex-col bg-black text-white" onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); load(e.dataTransfer.files[0]) }}>
@@ -725,11 +755,16 @@ export default function App() {
             <div data-testid="ai-log" data-count={aiN} className="max-h-36 overflow-y-auto no-scrollbar flex flex-col gap-2 mb-2" aria-live="polite">
               {!aiLog.length && <div className="text-[12px] text-[#8e8e93]">Tell me what to change. I use the editor's tools, so I can reshape your body and face, retouch skin, remove hair, and change colour, background and crop.</div>}
               {aiLog.map((m, i) => <div key={i} className="fade-in"><div className="ml-auto w-fit max-w-[85%] px-3 py-1.5 rounded-2xl rounded-br-md bg-white text-black text-[13px]">{m.q}</div>
-                <div data-testid="ai-reply" className={`mt-1 w-fit max-w-[90%] px-3 py-1.5 rounded-2xl rounded-bl-md bg-[#1c1c1e] text-[13px] ${m.pending ? 'text-[#8e8e93]' : ''}`}>{m.a}</div></div>)}
+                {m.pending ? <div data-testid="ai-thinking" className="mt-1 w-fit px-3 py-1.5 rounded-2xl rounded-bl-md bg-[#1c1c1e] text-[13px] text-[#8e8e93] flex items-center gap-2">{m.a}<span className="dots"><i /><i /><i /></span></div>
+                  : <div data-testid="ai-reply" className="mt-1 w-fit max-w-[90%] px-3 py-1.5 rounded-2xl rounded-bl-md bg-[#1c1c1e] text-[13px]">{m.a}</div>}</div>)}
             </div>
-            <div className="flex gap-2 overflow-x-auto no-scrollbar pb-2">{AI_SUGGEST.map(x => <button key={x} onClick={() => submitAI(x)} className="press shrink-0 px-3 h-8 rounded-full bg-[#1c1c1e] text-[12px] text-[#d1d1d6]">{x}</button>)}</div>
+            <div className="flex gap-2 overflow-x-auto no-scrollbar pb-2">
+              {aiAsk ? aiAsk.options.map(([label, say]) => <button key={label} disabled={aiBusy} onClick={() => submitAI(say, { label })} className="press shrink-0 px-3 h-8 rounded-full bg-white text-black text-[12px] font-medium disabled:opacity-40">{label}</button>)
+                : aiFollow ? aiFollow.map(([label, say, o]) => <button key={label} disabled={aiBusy} onClick={() => submitAI(say || '', o || { label })} className="press shrink-0 px-3 h-8 rounded-full bg-[#2c2c2e] text-[12px] text-white disabled:opacity-40">{label}</button>)
+                : AI_SUGGEST.map(x => <button key={x} disabled={aiBusy} onClick={() => submitAI(x)} className="press shrink-0 px-3 h-8 rounded-full bg-[#1c1c1e] text-[12px] text-[#d1d1d6] disabled:opacity-40">{x}</button>)}
+            </div>
             <form className="flex items-center gap-2 pb-2" onSubmit={e => { e.preventDefault(); submitAI(aiText) }}>
-              <input ref={aiIn} aria-label="Ask AI" value={aiText} onChange={e => setAiText(e.target.value)} placeholder="e.g. bigger arms and remove my beard" enterKeyHint="send"
+              <input ref={aiIn} aria-label="Ask AI" value={aiText} onChange={e => setAiText(e.target.value)} placeholder={aiAsk ? "Or type your answer…" : "e.g. bigger arms and remove my beard"} enterKeyHint="send"
                 className="flex-1 h-10 px-4 rounded-full bg-[#1c1c1e] text-[14px] outline-none placeholder:text-[#636366]" style={{ userSelect: 'text', WebkitUserSelect: 'text' }} />
               <button aria-label="Send" disabled={!aiText.trim() || aiBusy} className="press w-10 h-10 rounded-full bg-white text-black grid place-items-center disabled:opacity-30"><Icon name="send" size={18} /></button>
             </form>

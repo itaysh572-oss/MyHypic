@@ -46,7 +46,8 @@ const T = [
   { id: 'faceSlim', path: 'shape.slim', keys: /\b(face|cheeks?)\b/, label: 'Slim face', need: 'face', natural: /\b(slim(?:mer)?|thin(?:ner)?|smaller|narrow(?:er)?|v-?line|v-?shape|sharp(?:er)?|defined|chisel(?:ed|led)?|snatch(?:ed)?|contour)\b/, neg: /\b(wider|fuller|rounder|bigger|chubb\w*)\b/ },
   // ---- retouch ----
   { id: 'hairRemove', path: 'adj.hairRemove', keys: /\b(body hair|arm hair|chest hair|leg hair|back hair|beard|stubble|mustache|moustache|facial hair|five o'?clock|unibrow|shave|shaved|hairless|hair remov\w*)\b/, label: 'Hair removal', min: 0, removal: true },
-  { id: 'smooth', path: 'adj.smooth', keys: /\b(skin|smooth(?:er)?|airbrush\w*|acne|pimples?|blemish(?:es)?|spots|wrinkles?|flawless|pores|complexion)\b/, label: 'Smooth skin', min: 0, removalIf: /\b(acne|pimples?|blemish(?:es)?|spots|wrinkles?|pores)\b/ },
+  { id: 'smoothBody', path: 'adj.smoothBody', keys: /\b(body|arms?|legs?|chest|back|shoulders?)\b.*\b(skin|smooth\w*|airbrush\w*)\b|\b(skin|smooth\w*)\b.*\b(body|arms?|legs?|chest|back)\b/, label: 'Smooth body skin', min: 0, need: 'seg' },
+  { id: 'smooth', path: 'adj.smooth', keys: /\b(skin|smooth(?:er)?|airbrush\w*|acne|pimples?|blemish(?:es)?|spots|wrinkles?|flawless|pores|complexion)\b/, label: 'Smooth face', min: 0, need: 'face', removalIf: /\b(acne|pimples?|blemish(?:es)?|spots|wrinkles?|pores)\b/ },
   // ---- background ----
   { id: 'bgBlur', path: 'adj.bgBlur', keys: /\b(blur\w*|bokeh|out of focus|portrait mode|depth)\b/, bg: true, label: 'Background blur', min: 0, need: 'seg', natural: /\b(blur\w*|bokeh|portrait|focus)\b/ },
   { id: 'bgBW', path: 'adj.bgBW', keys: /\b(black and white|black & white|b&w|bw|monochrome|grayscale|greyscale|gr[ae]y)\b/, bgOnly: true, label: 'Background B&W', min: 0, need: 'seg', natural: /./ },
@@ -128,6 +129,8 @@ export function interpret(text, params, ctx = {}) {
     else if (!tg.natural && NEG.test(c)) dir = -1
     else if (tg.natural && NEG.test(c) && !tg.natural.test(c)) dir = -1
     else if (dirHint && !removal) dir = dirHint
+    const explicit = /(\d{1,3})\s*(%|percent)|\b(?:to|at)\s+\d{1,3}\b/.test(c)
+    if (explicit && !MORE.test(c)) return dir * amt                                    // "arms to 40" = exactly 40
     if ((tg.min ?? -1) >= 0 && dir < 0) return Math.max(0, cur - amt)                   // "less smoothing"
     if (MORE.test(c) && Math.sign(cur) === dir && cur) return cur + dir * Math.max(.2, amt * .4)
     if (cur && Math.sign(cur) === -dir) return cur + dir * Math.min(Math.abs(cur), amt)  // going back toward 0
@@ -153,7 +156,7 @@ export function interpret(text, params, ctx = {}) {
         p = { ...p, hairHex: hc[1], hairAmt: r2(Math.max(.55, amountOf(c) + .2)) }; changes.push({ label: `Hair colour: ${hc[2]}`, from: 0, to: p.hairAmt }); continue
       }
     }
-    if (AUTO_RETOUCH.test(c) && !/\b(arms?|waist|chest|legs?|shoulders?)\b/.test(c)) {
+    if (AUTO_RETOUCH.test(c) && !/\b(arms?|waist|chest|legs?|shoulders?)\b/.test(c) && (/\b(me|my|myself|face|i)\b/.test(c) || /^\s*(retouch|beautify|glow ?up)/.test(c))) {
       for (const [path, v, label] of [['adj.smooth', .4, 'Smooth skin'], ['adj.teeth', .3, 'Teeth'], ['adj.eyesBright', .25, 'Bright eyes'], ['adj.sharpen', .15, 'Sharpen']]) apply({ path, label, min: 0, need: path === 'adj.sharpen' ? null : 'face' }, Math.max(get(p, path), v))
       continue
     }
@@ -186,12 +189,15 @@ export function interpret(text, params, ctx = {}) {
       .filter((tg, _, all) => !(tg.id === 'exposure' && all.some(x => ['eyesBright', 'teeth', 'shadows', 'highlights', 'bgDim'].includes(x.id))))
       .filter(tg => !(tg.id === 'bgBlur' && !isBg && !/\b(portrait mode|bokeh)\b/.test(c)))
       .filter((tg, _, all) => !(tg.id === 'smile' && all.some(x => x.id === 'teeth')))
+      .filter((tg, _, all) => !(tg.id === 'faceSlim' && all.some(x => x.id === 'smooth' || x.id === 'smoothBody') && !tg.natural.test(c)))
+      .filter((tg, _, all) => !(['arms', 'armLen', 'chest', 'shoulders', 'legs', 'smooth'].includes(tg.id) && all.some(x => x.id === 'smoothBody')))
+      .filter((tg, _, all) => !(tg.id === 'muscle' && all.some(x => ['arms', 'armLen', 'shoulders', 'chest'].includes(x.id))))
       .filter((tg, _, all) => !(tg.id === 'eyes' && all.some(x => x.id === 'eyeDist')))
       .filter((tg, _, all) => !(tg.id === 'nose' && all.some(x => x.id === 'noseLen')))
       .filter((tg, _, all) => !(tg.id === 'lips' && all.some(x => x.id === 'mouth')))
     if (matched.length) { for (const tg of matched) apply(tg, valueFor(tg, c, hint)); continue }
     // whole-body requests
-    if (MUSCLE.test(c) && /\b(me|my body|myself|i|physique|body|look)\b|^\s*(make )?(it )?(bigger|buff|jacked|swole|muscular)/.test(c)) {
+    if (MUSCLE.test(c) && (/\b(me|my body|myself|i|physique|body)\b/.test(c) || /^\s*(buff|jacked|swole|muscular|ripped|gains)\b/.test(c))) {
       const tg = { path: 'body.muscle', label: 'Muscle', need: 'body' }; apply(tg, valueFor(tg, c, hint)); continue
     }
     if (SLIM.test(c) && /\b(me|my body|myself|i|body|figure)\b/.test(c)) { const tg = { path: 'body.slim', label: 'Slim body', need: 'body', min: 0, natural: SLIM_RE }; apply(tg, valueFor(tg, c, 1)); continue }
@@ -201,6 +207,13 @@ export function interpret(text, params, ctx = {}) {
       continue
     }
     if (AUTO_ENHANCE.test(c) && ctx.auto) { const a = ctx.auto(); for (const k in a) apply({ path: `adj.${k}`, label: k[0].toUpperCase() + k.slice(1) }, a[k]); continue }
+    // not clear enough to act on: ask instead of guessing
+    if (!out.ask) {
+      if (/\b(bigger|larger|thicker|wider|buff|bulk\w*)\b/.test(c)) out.ask = { text: 'Which part should I make bigger?', template: 'make my {x} bigger', options: [['Arms', 'make my arms bigger'], ['Shoulders', 'wider shoulders'], ['Chest', 'bigger chest'], ['Whole upper body', 'make me more muscular']] }
+      else if (/\b(slim\w*|thin\w*|smaller|skinn\w*)\b/.test(c)) out.ask = { text: 'What should I slim down?', template: 'slimmer {x}', options: [['Face', 'slimmer face'], ['Waist', 'slimmer waist'], ['Whole body', 'make me slimmer']] }
+      else if (/\bhair\b/.test(c) && /\b(remov\w*|rid|clean|less)\b/.test(c)) out.ask = { text: 'Which hair do you mean?', options: [['Body hair', 'remove body hair'], ['Stubble / beard', 'remove my stubble'], ['Hair colour', 'remove hair colour']] }
+      else if (/\b(better|nicer|improve|fix|good|best)\b/.test(c)) out.ask = { text: 'What should I focus on?', options: [['Retouch my face', 'retouch my face'], ['More muscular', 'make me more muscular'], ['Better colours', 'enhance'], ['Blur background', 'blur the background']] }
+    }
     skipped.push(`"${c}"`)
   }
   out.params = p; out.changes = changes; out.skipped = skipped
@@ -212,7 +225,11 @@ export function interpret(text, params, ctx = {}) {
   if (unsupported.size) parts.push(`I can't ${[...unsupported].join(' or ')} — that needs generative AI, which this on-device editor doesn't have.`)
   const unknown = skipped.filter(s => s.startsWith('"')), missing = skipped.filter(s => !s.startsWith('"'))
   if (missing.length) parts.push('Skipped: ' + missing.join(', ') + '.')
-  if (unknown.length) parts.push(`I didn't understand ${unknown.join(' and ')}. Try things like "bigger arms", "slimmer waist", "remove beard", "blur the background" or "golden hour".`)
+  if (unknown.length && out.ask) parts.push(out.ask.text)
+  else if (unknown.length) parts.push(`I'm not sure what you mean by ${unknown.join(' and ')}. Try things like "bigger arms", "slimmer waist", "remove beard", "blur the background" or "golden hour".`)
+  const strong = changes.filter(ch => ch.path && /^(body|shape)\./.test(ch.path) && Math.abs(ch.to) >= .85)
+  if (strong.length) { out.strong = strong.map(ch => ch.path); parts.push(`${strong.map(ch => ch.label).join(' and ')} ${strong.length > 1 ? 'are' : 'is'} at a strong setting, which can look edited.`) }
+  if (changes.length) out.followups = true
   out.reply = parts.join(' ') || "I didn't catch that. Try \"make my arms bigger\" or \"smooth my skin\"."
   return out
 }

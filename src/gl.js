@@ -6,8 +6,13 @@ const PUSH_HARDNESS = 0.3
 const DISP = `vec2 dec(vec4 t){return vec2(t.r*65280.+t.g*255.-32768.,t.b*65280.+t.a*255.-32768.)/65535.;}
 vec2 dispAt(sampler2D T,vec2 uv,vec2 sz){vec2 p=uv*sz-.5;vec2 i=floor(p),f=p-i;
   vec2 a=dec(texture2D(T,(i+.5)/sz)),b=dec(texture2D(T,(i+vec2(1.5,.5))/sz)),c=dec(texture2D(T,(i+vec2(.5,1.5))/sz)),d=dec(texture2D(T,(i+1.5)/sz));
-  return mix(mix(a,b,f.x),mix(c,d,f.x),f.y);}`
-const FS = `precision highp float;
+  return mix(mix(a,b,f.x),mix(c,d,f.x),f.y);}
+vec4 bsw(float t){float t2=t*t,t3=t2*t;return vec4((1.-t)*(1.-t)*(1.-t),3.*t3-6.*t2+4.,-3.*t3+3.*t2+3.*t+1.,t3)/6.;}
+vec2 dispSmooth(sampler2D T,vec2 uv,vec2 sz){vec2 p=uv*sz-.5;vec2 i=floor(p),f=p-i;vec4 wx=bsw(f.x),wy=bsw(f.y);vec2 r=vec2(0.);
+  for(int y=0;y<4;y++){float wyv=y==0?wy.x:y==1?wy.y:y==2?wy.z:wy.w;for(int x=0;x<4;x++){float wxv=x==0?wx.x:x==1?wx.y:x==2?wx.z:wx.w;r+=dec(texture2D(T,(i+vec2(float(x)-.5,float(y)-.5))/sz))*wxv*wyv;}}
+  return r;}`
+const FS = `#extension GL_OES_standard_derivatives : enable
+precision highp float;
 varying vec2 vUv;
 // textures: 0 photo, 1 face mask (r skin, g teeth, b eyes), 2 person seg (r hair, g person, b body skin), 3 liquify field,
 // 4 original (compare), 5 protect brush mask, 6 smoothed skin layer, 7 hair-removed layer
@@ -17,11 +22,20 @@ uniform vec3 uHairCol;uniform float uHairAmt,uT,uMotAmt;uniform int uMot;
 uniform vec2 uDispSz,uCrop,uSrc;
 uniform float uRot,uAspect,uCompare;
 uniform sampler2D uShape;uniform vec2 uShapeSz;uniform float uHasShape;   // face + body reshape: one smooth, pre-blurred displacement field
-uniform float uSharp,uVig,uFade,uSat,uExp,uCon,uHi,uSh,uWarm,uTint,uVib,uGrain,uSmooth,uTeeth,uEyes,uHairRm,uBgBlur,uBgBW,uBgDim;
+uniform float uSharp,uVig,uFade,uSat,uExp,uCon,uHi,uSh,uWarm,uTint,uVib,uGrain,uSmooth,uSmoothBody,uTeeth,uEyes,uHairRm,uBgBlur,uBgBW,uBgDim,uNoise;
+// Catmull-Rom (bicubic) photo sampling in 9 bilinear taps: sharper than bilinear where the photo is enlarged
+vec3 texCubic(sampler2D T,vec2 uv,vec2 sz){vec2 p=uv*sz,tc=floor(p-.5)+.5,f=p-tc;
+  vec2 w0=f*(-.5+f*(1.-.5*f)),w1=1.+f*f*(-2.5+1.5*f),w2=f*(.5+f*(2.-1.5*f)),w3=f*f*(-.5+.5*f),w12=w1+w2,o12=w2/w12;
+  vec2 t0=(tc-1.)/sz,t3=(tc+2.)/sz,t12=(tc+o12)/sz;
+  vec3 r=texture2D(T,vec2(t0.x,t0.y)).rgb*w0.x*w0.y+texture2D(T,vec2(t12.x,t0.y)).rgb*w12.x*w0.y+texture2D(T,vec2(t3.x,t0.y)).rgb*w3.x*w0.y
+   +texture2D(T,vec2(t0.x,t12.y)).rgb*w0.x*w12.y+texture2D(T,vec2(t12.x,t12.y)).rgb*w12.x*w12.y+texture2D(T,vec2(t3.x,t12.y)).rgb*w3.x*w12.y
+   +texture2D(T,vec2(t0.x,t3.y)).rgb*w0.x*w3.y+texture2D(T,vec2(t12.x,t3.y)).rgb*w12.x*w3.y+texture2D(T,vec2(t3.x,t3.y)).rgb*w3.x*w3.y;
+  return clamp(r,0.,1.);}
+float hash(vec2 p){p=fract(p*vec2(443.897,441.423));p+=dot(p,p.yx+19.19);return fract((p.x+p.y)*p.x);}
 ${DISP}
 float sstep(float a,float b,float x){return smoothstep(a,b,x);}
 void main(){
-  vec2 q=(vUv-.5)*uCrop;
+  vec2 q=(vUv-.5)*uCrop;vec2 qpx=q;   // full-resolution output pixel position (used for grain)
   float c=cos(uRot),sn=sin(uRot);
   q=vec2(c*q.x-sn*q.y,sn*q.x+c*q.y);
   vec2 s=.5+q/uSrc;
@@ -33,32 +47,46 @@ void main(){
   else if(uMot==4)s=c0+(s-c0)/(1.+.05*uMotAmt)+vec2(sin(uT*180.),cos(uT*140.))*.006*uMotAmt;
   else if(uMot==5)s=c0+(s-c0)/(1.+uMotAmt*.06*(1.+sin(uT*25.13)));
   vec2 s0=s;
-  if(uLiq>.5)s-=dispAt(uDisp,s,uDispSz);
-  if(uHasShape>.5)s-=dispAt(uShape,s,uShapeSz);
-  if(uFrzOn>.5)s=mix(s,s0,texture2D(uFrz,s0).r);          // painted protect areas never move
+  if(uLiq>.5)s-=dispSmooth(uDisp,s,uDispSz);
+  if(uHasShape>.5)s-=dispSmooth(uShape,s,uShapeSz);
+  if(uFrzOn>.5)s=mix(s,s0,texture2D(uFrz,s0).r);
+  // how much this spot is being enlarged by the warps (1 = not at all)
+  float mag=1.;
+#ifdef GL_OES_standard_derivatives
+  vec2 ax=dFdx(s0)*uSrc,ay=dFdy(s0)*uSrc,bx=dFdx(s)*uSrc,by=dFdy(s)*uSrc;
+  mag=sqrt(abs(ax.x*ay.y-ax.y*ay.x)/max(abs(bx.x*by.y-bx.y*by.x),1e-9));
+#endif
+  float grow=clamp((mag-1.04)*2.5,0.,1.);
   vec3 col=texture2D(uTex,s).rgb;
+  if(grow>0.){ // enlarged: sharper resampling, and the magnified grain is cleaned so fresh grain can replace it
+    vec2 g1=vec2(.9,.0)/uSrc,g2=vec2(0.,.9)/uSrc;
+    vec3 cl=(texCubic(uTex,s,uSrc)*2.+texture2D(uTex,s+g1).rgb+texture2D(uTex,s-g1).rgb+texture2D(uTex,s+g2).rgb+texture2D(uTex,s-g2).rgb)/6.;
+    col=mix(col,mix(texCubic(uTex,s,uSrc),cl,clamp(mag-1.,0.,.85)),grow);
+  }
   if(uProtect>.5&&uHasSeg>.5){                           // layered: the person is warped over an untouched background
     float a=smoothstep(.3,.7,max(texture2D(uSeg,s).g,texture2D(uSeg,s0).g)); // narrow edge = no double image next to the body
-    col=mix(texture2D(uTex,s0).rgb,col,a);
+    col=mix(texture2D(uTex,s0).rgb,col,a);grow*=a;           // protected background did not move: no grain fix needed there
   }
   if(uMot==6){vec2 go=vec2(sin(uT*90.)*.012*uMotAmt*step(.75,fract(uT*9.)),0.);col.r=texture2D(uTex,s+go).r;col.b=texture2D(uTex,s-go).b;}
   vec3 m=texture2D(uMask,s).rgb;
   vec3 sg=uHasSeg>.5?texture2D(uSeg,s).rgb:vec3(0.);
   float skin=clamp(max(m.r,sg.b),0.,1.);                 // faces (all of them) + arms, chest, legs
+  float smoothW=clamp(uSmooth*m.r+uSmoothBody*sg.b,0.,1.); // face and body skin are smoothed separately
+  float edited=grow;                                     // how much of the photo's natural grain this pixel lost
   vec2 px=1./uSrc;
   float hairness=0.;
   if(uHairRm>0.&&uHasClean>.5){
     vec3 cl=texture2D(uClean,s).rgb;
     hairness=smoothstep(.015,.075,dot(cl-col,vec3(.299,.587,.114)))*clamp(skin*1.2,0.,1.); // strands are darker than the skin around them
-    col=mix(col,cl,clamp(hairness*(.35+uHairRm*.9),0.,1.));
+    float hk=clamp(hairness*(.35+uHairRm*.9),0.,1.);col=mix(col,cl,hk);edited=max(edited,hk*.8);
   }
-  if(uSmooth>0.&&uHasLow>.5){
+  if(smoothW>0.&&uHasLow>.5){
     vec3 t0=texture2D(uTex,s).rgb,bl=(texture2D(uTex,s+vec2(px.x*1.5,0.)).rgb+texture2D(uTex,s-vec2(px.x*1.5,0.)).rgb+texture2D(uTex,s+vec2(0.,px.y*1.5)).rgb+texture2D(uTex,s-vec2(0.,px.y*1.5)).rgb)*.25;
     vec3 detail=(t0-bl)*(1.-hairness);  // keep pores, drop removed hair
     vec3 sm=texture2D(uLow,s).rgb+detail*.38;
-    col=mix(col,sm,clamp(uSmooth*skin,0.,1.));
+    col=mix(col,sm,smoothW);edited=max(edited,smoothW*.7);
   }
-  if(uSharp>0.){vec2 t=1.5*px;vec3 bl=(texture2D(uTex,s+vec2(t.x,0.)).rgb+texture2D(uTex,s-vec2(t.x,0.)).rgb+texture2D(uTex,s+vec2(0.,t.y)).rgb+texture2D(uTex,s-vec2(0.,t.y)).rgb)/4.;col+=(texture2D(uTex,s).rgb-bl)*uSharp*1.5*(1.-.8*skin*uSmooth);}
+  if(uSharp>0.){vec2 t=1.5*px;vec3 bl=(texture2D(uTex,s+vec2(t.x,0.)).rgb+texture2D(uTex,s-vec2(t.x,0.)).rgb+texture2D(uTex,s+vec2(0.,t.y)).rgb+texture2D(uTex,s-vec2(0.,t.y)).rgb)/4.;col+=(texture2D(uTex,s).rgb-bl)*uSharp*1.5*(1.-.8*smoothW);}
   float hm=sg.r;
   if(uHairAmt>0.&&hm>.01){float lh=dot(col,vec3(.299,.587,.114));col=mix(col,clamp(uHairCol*(.25+1.5*lh)+lh*lh*.2,0.,1.),hm*uHairAmt);}
   if(uHasSeg>.5&&(uBgBlur>0.||uBgBW>0.||uBgDim>0.)){     // background tools: everything that is not a person
@@ -67,10 +95,11 @@ void main(){
       vec3 acc=vec3(0.);float ws=0.;float rr=uBgBlur*.018;
       for(int i=0;i<24;i++){float fi=float(i);float ang=fi*2.39996;float rad=rr*sqrt((fi+.5)/24.);
         vec2 o=vec2(cos(ang)*rad/uAspect,sin(ang)*rad);float w=1.-texture2D(uSeg,s+o).g;acc+=texture2D(uTex,s+o).rgb*w;ws+=w;}
-      if(ws>.01)col=mix(col,acc/ws,bg*sstep(0.,.15,uBgBlur));
+      if(ws>.01){float bw=bg*sstep(0.,.15,uBgBlur);col=mix(col,acc/ws,bw);edited=max(edited,bw*.9);}
     }
     float lb=dot(col,vec3(.299,.587,.114));col=mix(col,vec3(lb),uBgBW*bg);col*=1.-uBgDim*.65*bg;
   }
+  if(edited>0.&&uNoise>0.){float gn=(hash(floor(qpx)+.37)+hash(floor(qpx)*1.31+7.1)-1.);col+=gn*uNoise*1.6*edited;}
   float l=dot(col,vec3(.299,.587,.114));
   col=mix(col,vec3(l),.6*uTeeth*m.g);
   col*=1.+.25*uTeeth*m.g+.25*uEyes*sstep(.5,.9,m.b);
@@ -106,11 +135,13 @@ const PRE_BIL = `precision highp float;varying vec2 vUv;uniform sampler2D uS;uni
 void main(){vec3 c0=texture2D(uS,vUv).rgb;vec3 acc=vec3(0.);float ws=0.;
   for(int i=-8;i<=8;i++){float fi=float(i);vec3 c=texture2D(uS,vUv+uDir*fi).rgb;vec3 d=c-c0;float w=exp(-fi*fi/32.)*exp(-dot(d,d)*55.);acc+=c*w;ws+=w;}
   gl_FragColor=vec4(acc/ws,1.);}`
-const UMAP = { exposure:'uExp', contrast:'uCon', highlights:'uHi', shadows:'uSh', warmth:'uWarm', tint:'uTint', vibrance:'uVib', grain:'uGrain', sharpen:'uSharp', vignette:'uVig', fade:'uFade', saturation:'uSat', smooth:'uSmooth', teeth:'uTeeth', eyesBright:'uEyes', hairRemove:'uHairRm', bgBlur:'uBgBlur', bgBW:'uBgBW', bgDim:'uBgDim' }
+const UMAP = { exposure:'uExp', contrast:'uCon', highlights:'uHi', shadows:'uSh', warmth:'uWarm', tint:'uTint', vibrance:'uVib', grain:'uGrain', sharpen:'uSharp', vignette:'uVig', fade:'uFade', saturation:'uSat', smooth:'uSmooth', smoothBody:'uSmoothBody', teeth:'uTeeth', eyesBright:'uEyes', hairRemove:'uHairRm', bgBlur:'uBgBlur', bgBW:'uBgBW', bgDim:'uBgDim' }
 
 export function createRenderer(canvas) {
   const gl = canvas.getContext('webgl', { preserveDrawingBuffer: true, antialias: false, powerPreference: 'default' })
   if (!gl) throw new Error('WebGL is not available')
+  gl.getExtension('OES_standard_derivatives') // lets the shader measure how much each spot is enlarged
+  let noise = 0
   const mk = (t, s) => { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(o)); return o }
   const pr = gl.createProgram()
   gl.attachShader(pr, mk(gl.VERTEX_SHADER, VS)); gl.attachShader(pr, mk(gl.FRAGMENT_SHADER, FS))
@@ -257,6 +288,7 @@ void main(){
       gl.texSubImage2D(gl.TEXTURE_2D, 0, r[0], r[1], r[2] - r[0], r[3] - r[1], gl.RGBA, gl.UNSIGNED_BYTE, b); gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true); liqUsed = true
     },
     lost: () => gl.isContextLost(),
+    setNoise: v => { noise = v },
     srcSize: () => [src.w, src.h],
     setHair(c) { upload(2, c || blank); hasSeg = !!c },
     // painted protect mask (a canvas, red channel). patchFreeze updates just the painted box.
@@ -332,7 +364,7 @@ void main(){
 
       for (const key in UMAP) gl.uniform1f(U(UMAP[key]), o.adj[key] || 0)
       const hr = o.hair || { col: [0, 0, 0], amt: 0 }, mo = o.mot || { id: 0, amt: 0, t: 0 }
-      gl.uniform3fv(U('uHairCol'), hr.col); gl.uniform1f(U('uHairAmt'), hr.amt); gl.uniform1f(U('uProtect'), o.protect ? 1 : 0); gl.uniform1f(U('uHasOrig'), hasOrig ? 1 : 0)
+      gl.uniform3fv(U('uHairCol'), hr.col); gl.uniform1f(U('uHairAmt'), hr.amt); gl.uniform1f(U('uProtect'), o.protect ? 1 : 0); gl.uniform1f(U('uNoise'), noise); gl.uniform1f(U('uHasOrig'), hasOrig ? 1 : 0)
       gl.uniform1i(U('uMot'), mo.id); gl.uniform1f(U('uMotAmt'), mo.amt); gl.uniform1f(U('uT'), mo.t)
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
     },
