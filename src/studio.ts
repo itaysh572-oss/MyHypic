@@ -1,5 +1,5 @@
 // Studio foundation: look library, stacking, prompt/parameter compiler, and the studio state machine.
-export const COLOR_KEYS = ['exposure', 'contrast', 'highlights', 'shadows', 'warmth', 'tint', 'vibrance', 'saturation', 'fade', 'sharpen', 'vignette', 'grain'] as const
+export const COLOR_KEYS = ['exposure', 'contrast', 'highlights', 'shadows', 'whites', 'blacks', 'dehaze', 'warmth', 'tint', 'vibrance', 'saturation', 'fade', 'sharpen', 'vignette', 'grain'] as const
 export type ColorKey = (typeof COLOR_KEYS)[number]
 export type Adjust = Record<ColorKey, number>
 export type Genre = 'editorial' | 'neon' | 'film' | 'surreal' | 'product' | 'social'
@@ -8,7 +8,7 @@ export type LightDir = 'front' | 'left' | 'right' | 'back' | 'top'
 export type Framing = 'close-up' | 'portrait' | 'full-body' | 'wide'
 
 export interface Look {
-  id: string; name: string; genre: Genre
+  id: string; name: string; genre: Genre; cat?: string
   delta: Partial<Adjust>              // what the on-device renderer does
   identityRisk: 0 | 1 | 2 | 3         // how far a generative backend may drift from the subject
   prompt: { style: string; lighting: string; lens: string; texture: string }
@@ -28,7 +28,26 @@ export const LOOKS: readonly Look[] = [
   L('golden-hour', 'Golden Hour', 'editorial', 1, { exposure: .1, contrast: .1, highlights: -.15, warmth: .5, tint: .1, vibrance: .25, vignette: .15, grain: .1 }, 'golden hour portrait', 'low warm sun, long soft shadows', '85mm portrait lens', 'warm glow'),
   L('moody-vintage', 'Moody Vintage', 'film', 1, { exposure: -.1, contrast: .2, highlights: -.3, shadows: .1, warmth: .15, tint: -.1, saturation: -.2, fade: .25, vignette: .35, grain: .5 }, 'moody vintage photograph', 'dim low-key light', '50mm vintage lens', 'faded colors, heavy grain'),
   L('noir', 'Noir', 'editorial', 1, { contrast: .4, saturation: -1, vignette: .3, grain: .3 }, 'black-and-white film noir', 'high-contrast chiaroscuro', '40mm lens', 'silver gelatin grain', 'color'),
+  // portrait & physique presets
+  L('clean-portrait', 'Clean Portrait', 'social', 0, { exposure: .06, contrast: .06, highlights: -.18, shadows: .14, whites: .08, vibrance: .12, warmth: .04, sharpen: .1 }, 'clean natural portrait', 'soft window light', '85mm portrait lens', 'true-to-life skin'),
+  L('soft-skin', 'Soft Skin', 'social', 0, { exposure: .08, contrast: -.08, highlights: -.22, shadows: .18, warmth: .06, tint: .04, vibrance: .08, fade: .06 }, 'soft beauty portrait', 'large diffused key light', '85mm lens', 'smooth even tones'),
+  L('bright-airy', 'Bright & Airy', 'social', 0, { exposure: .18, contrast: -.06, highlights: -.25, shadows: .25, whites: .12, saturation: -.06, warmth: .03 }, 'bright airy lifestyle photo', 'high-key daylight', '35mm lens', 'light pastel tones'),
+  L('gym-contrast', 'Gym Contrast', 'editorial', 0, { contrast: .28, highlights: -.2, shadows: -.08, whites: .1, blacks: -.18, dehaze: .15, saturation: -.12, sharpen: .25, vignette: .2 }, 'high-contrast fitness photo', 'hard overhead gym light', '50mm lens', 'crisp muscle detail'),
+  L('gym-gritty', 'Gritty', 'editorial', 1, { exposure: -.05, contrast: .35, highlights: -.3, blacks: -.22, dehaze: .25, saturation: -.3, warmth: .05, sharpen: .35, vignette: .3, grain: .2 }, 'gritty bodybuilding poster', 'dramatic top light', '35mm lens', 'gritty detail'),
+  L('bronze', 'Bronze', 'editorial', 1, { contrast: .2, highlights: -.15, blacks: -.1, warmth: .28, tint: .05, vibrance: .18, sharpen: .2, vignette: .15 }, 'bronzed physique shot', 'warm key light', '85mm lens', 'warm glowing skin'),
+  L('silver', 'Silver', 'editorial', 0, { contrast: .15, highlights: -.1, shadows: .1, whites: .1, saturation: -1, grain: .15 }, 'soft black-and-white portrait', 'soft light', '50mm lens', 'fine grain', 'color'),
+  L('high-key-bw', 'High-key B&W', 'editorial', 0, { exposure: .15, contrast: .1, highlights: -.1, shadows: .25, whites: .15, saturation: -1 }, 'bright black-and-white portrait', 'high-key light', '85mm lens', 'clean tones', 'color'),
 ]
+const CATS: Record<string, string> = {
+  'clean-portrait': 'Portrait', 'soft-skin': 'Portrait', 'bright-airy': 'Portrait', 'punchy-social': 'Portrait',
+  'gym-contrast': 'Gym', 'gym-gritty': 'Gym', 'bronze': 'Gym', 'product-spot': 'Gym',
+  'clean-film': 'Film', 'halation-glow': 'Film', 'moody-vintage': 'Film',
+  'editorial-flash': 'Editorial', 'golden-hour': 'Editorial',
+  'neon-nights': 'Moody', 'dream-haze': 'Moody',
+  'noir': 'B&W', 'silver': 'B&W', 'high-key-bw': 'B&W',
+}
+for (const l of LOOKS) l.cat = CATS[l.id] || 'Editorial'
+export const LOOK_CATS = ['Portrait', 'Gym', 'Film', 'Editorial', 'Moody', 'B&W']
 
 const UNIPOLAR: ReadonlySet<ColorKey> = new Set<ColorKey>(['fade', 'sharpen', 'vignette', 'grain'])
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))

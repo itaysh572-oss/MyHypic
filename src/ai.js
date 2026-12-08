@@ -28,9 +28,18 @@ const T = [
   { id: 'chest', path: 'body.chest', keys: /\b(chest|pecs?|pectorals?)\b/, label: 'Chest', need: 'body' },
   { id: 'waist', path: 'body.waist', keys: /\b(waist|stomach|belly|tummy|gut|love handles|midsection|core)\b/, label: 'Waist', need: 'body', natural: /\b(slim|slimmer|smaller|thinner|tight|tighter|flat|flatter|snatch(?:ed)?|tuck|cinch|less|lose|reduce|trim|toned)\b/, neg: /\b(wider|bigger|thicker|fuller)\b/ },
   { id: 'hips', path: 'body.hips', keys: /\b(hips?|thighs?)\b/, label: 'Hips', need: 'body', natural: /\b(slim|slimmer|smaller|thinner|narrow(?:er)?|less)\b/, neg: /\b(wider|bigger|curvier|curvy|fuller|thicker)\b/ },
-  { id: 'legs', path: 'body.legs', keys: /\b(legs?|taller|tall|height)\b/, label: 'Legs', need: 'body', neg: /\bshorter\b/ },
+  { id: 'height', path: 'body.height', keys: /\b(taller|tall|height|stature)\b/, label: 'Height', need: 'body', neg: /\bshorter\b/ },
+  { id: 'torso', path: 'body.torso', keys: /\btorso\b/, label: 'Torso length', need: 'body', natural: /\b(longer|taller|stretch\w*)\b/, neg: /\bshorter\b/ },
+  { id: 'taper', path: 'body.taper', keys: /\b(v-?taper|taper(?:ed)?)\b/, label: 'V-taper', need: 'body' },
+  { id: 'legs', path: 'body.legs', keys: /\blegs?\b/, label: 'Legs', need: 'body', neg: /\bshorter\b/ },
   { id: 'head', path: 'body.head', keys: /\bhead\b/, label: 'Head size', need: 'body' },
+  { id: 'vasc', path: 'adj.vasc', keys: /\b(veins?|veiny|vascular\w*|vasc)\b/, label: 'Vascularity', min: 0, need: 'seg' },
+  { id: 'definition', path: 'adj.definition', keys: /\b(definition|shredded|striations?|abs|six ?pack|muscle detail)\b/, label: 'Muscle definition', min: 0, need: 'seg' },
+  { id: 'rim', path: 'adj.rim', keys: /\brim ?light\w*\b/, label: 'Rim light', min: 0, need: 'seg' },
+  { id: 'relight', path: 'adj.relight', keys: /\b(relight|dramatic light\w*|gym light\w*|overhead light\w*|key light|studio light\w*)\b/, label: 'Relight', min: 0, need: 'seg' },
   // ---- face ----
+  { id: 'underEye', path: 'adj.underEye', keys: /\b(dark circles?|under ?-?eyes?|eye bags?|bags under)\b/, label: 'Under-eye', need: 'face', min: 0, removal: true, natural: /./ },
+  { id: 'shine', path: 'adj.shine', keys: /\b(shine|shiny|oily|oil|greasy)\b/, label: 'Shine', need: 'face', min: 0, removal: true, natural: /./ },
   { id: 'eyesBright', path: 'adj.eyesBright', keys: /\b(bright(?:en|er)?|whiter|white|sparkl\w*|clear(?:er)?)\b.*\beyes?\b|\beyes?\b.*\b(bright(?:en|er)?|whiter|sparkl\w*|clear(?:er)?)\b/, label: 'Bright eyes', need: 'face', min: 0 },
   { id: 'eyes', path: 'shape.eyes', keys: /\beyes?\b/, label: 'Eyes', need: 'face' },
   { id: 'nose', path: 'shape.nose', keys: /\bnose\b/, label: 'Nose', need: 'face', natural: /\b(smaller|thinner|slimmer|narrow(?:er)?|slim)\b/, neg: /\b(bigger|wider|larger)\b/ },
@@ -70,7 +79,7 @@ const LOOKS = [
   [/\bgolden hour|sunset|golden\b/, 'golden-hour', 'Golden Hour'], [/\bnoir\b/, 'noir', 'Noir'], [/\b(neon|cyberpunk|night ?life)\b/, 'neon-nights', 'Neon Nights'],
   [/\b(dreamy|dream|ethereal|haze|hazy|soft glow)\b/, 'dream-haze', 'Dream Haze'], [/\b(editorial|magazine|fashion|flash)\b/, 'editorial-flash', 'Editorial Flash'],
   [/\b(cinematic|movie|film still|halation)\b/, 'halation-glow', 'Halation Glow'], [/\b(vintage|retro|moody|old school)\b/, 'moody-vintage', 'Moody Vintage'],
-  [/\b(film|analog|35 ?mm|kodak|portra)\b/, 'clean-film', 'Clean Film'], [/\b(product|studio light)\b/, 'product-spot', 'Product Spotlight'],
+  [/\b(film|analog|35 ?mm|kodak|portra)\b/, 'clean-film', 'Clean Film'], [/\bproduct\b/, 'product-spot', 'Product Spotlight'],
   [/\b(instagram|insta|social|punchy filter|vibrant filter)\b/, 'punchy-social', 'Punchy Social'],
 ]
 const HAIR_COLORS = [[/\bplatinum|silver|white|gr[ae]y\b/, '#f2e1b3', 'Platinum'], [/\bblond(?:e)?|honey|golden\b/, '#d4a76a', 'Honey blonde'], [/\b(red|ginger|copper)\b/, '#b3261e', 'Red'],
@@ -91,7 +100,7 @@ function set(p, path, v) { const [a, b] = path.split('.'); return b ? { ...p, [a
 function amountOf(c) {
   const pct = c.match(/(\d{1,3})\s*(%|percent)/) || c.match(/\b(?:by|to)\s+(\d{1,3})\b/)
   if (pct) return CLAMP(+pct[1] / 100, 0, 1)
-  if (TINY.test(c)) return .3
+  if (TINY.test(c.replace(/\b(rim|key|gym|overhead|studio|dramatic) light\w*/g, ''))) return .3
   if (STRONG.test(c)) return .9
   return .6
 }
@@ -186,7 +195,9 @@ export function interpret(text, params, ctx = {}) {
       .filter((tg, _, all) => !(tg.id === 'eyes' && all.some(x => x.id === 'eyesBright')))
       .filter((tg, _, all) => !(tg.id === 'smooth' && all.some(x => x.id === 'hairRemove')))
       .filter((tg, _, all) => !(tg.id === 'saturation' && all.some(x => x.id === 'bw')))
-      .filter((tg, _, all) => !(tg.id === 'exposure' && all.some(x => ['eyesBright', 'teeth', 'shadows', 'highlights', 'bgDim'].includes(x.id))))
+      .filter((tg, _, all) => !(tg.id === 'exposure' && all.some(x => ['eyesBright', 'teeth', 'shadows', 'highlights', 'bgDim', 'underEye', 'rim', 'relight'].includes(x.id))))
+      .filter((tg, _, all) => !(['eyes', 'eyesBright'].includes(tg.id) && all.some(x => x.id === 'underEye')))
+      .filter((tg, _, all) => !(tg.id === 'muscle' && all.some(x => x.id === 'vasc' || x.id === 'definition')))
       .filter(tg => !(tg.id === 'bgBlur' && !isBg && !/\b(portrait mode|bokeh)\b/.test(c)))
       .filter((tg, _, all) => !(tg.id === 'smile' && all.some(x => x.id === 'teeth')))
       .filter((tg, _, all) => !(tg.id === 'faceSlim' && all.some(x => x.id === 'smooth' || x.id === 'smoothBody') && !tg.natural.test(c)))

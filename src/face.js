@@ -138,3 +138,18 @@ export const NO_OPS = { n: 0, A: new Float32Array(96), D: new Float32Array(48) }
 
 // biggest face first (reshape sliders act on it; masks use every face)
 export const byFaceSize = faces => [...(faces || [])].sort((a, b) => Math.abs(b[454].x - b[234].x) - Math.abs(a[454].x - a[234].x))
+// under-eye mask (red channel): a soft crescent just below each eye, for the under-eye brightener
+export function buildAux(faces, W, H, c = document.createElement('canvas')) {
+  const k = Math.min(1, 512 / W), mw = Math.round(W * k), mh = Math.round(H * k)
+  if (c.width !== mw || c.height !== mh) { c.width = mw; c.height = mh }
+  const g = c.getContext('2d'); g.fillStyle = '#000'; g.fillRect(0, 0, mw, mh)
+  for (const lm of faces || []) for (const [a, b] of [[33, 133], [362, 263]]) {
+    const A = [lm[a].x * mw, lm[a].y * mh], B = [lm[b].x * mw, lm[b].y * mh], ew = Math.hypot(B[0] - A[0], B[1] - A[1])
+    if (!(ew > 1)) continue
+    const ang = Math.atan2(B[1] - A[1], B[0] - A[0]), cx = (A[0] + B[0]) / 2 - Math.sin(ang) * ew * .5, cy = (A[1] + B[1]) / 2 + Math.cos(ang) * ew * .5
+    g.save(); g.translate(cx, cy); g.rotate(ang); g.scale(1, .42)
+    const gr = g.createRadialGradient(0, 0, 0, 0, 0, ew * .62); gr.addColorStop(0, 'rgba(255,0,0,.95)'); gr.addColorStop(.55, 'rgba(255,0,0,.6)'); gr.addColorStop(1, 'rgba(255,0,0,0)')
+    g.fillStyle = gr; g.beginPath(); g.arc(0, 0, ew * .62, 0, 7); g.fill(); g.restore()
+  }
+  return c
+}

@@ -4,7 +4,7 @@
 // The shader samples it per pixel (backward mapping: output pixel shows the photo at p - offset).
 
 export const FACE_DEFAULT = { slim: 0, jaw: 0, chin: 0, forehead: 0, eyes: 0, eyeDist: 0, nose: 0, noseLen: 0, lips: 0, mouth: 0, smile: 0 }
-export const BODY_DEFAULT = { muscle: 0, arms: 0, armLen: 0, shoulders: 0, chest: 0, waist: 0, hips: 0, legs: 0, slim: 0, head: 0 }
+export const BODY_DEFAULT = { muscle: 0, arms: 0, armLen: 0, shoulders: 0, taper: 0, chest: 0, waist: 0, hips: 0, height: 0, torso: 0, legs: 0, slim: 0, head: 0 }
 
 const LONG = 384
 const g3 = t => (t >= 1 ? 0 : (1 - t * t) ** 3)               // compact, C2-smooth bump (1 at 0, 0 at 1)
@@ -110,7 +110,7 @@ function bodyOps(pose, B, P, each, ox, oy, aspect, mask) {
     const w = (a + b) / 2
     return w > fallback * .4 && w < max * .98 ? w : fallback
   }
-  const m = B.muscle
+  const m = B.muscle, arms = []
   // ---- arms: thickness along the whole arm (shoulder -> elbow -> wrist), measured width ----
   const armK = .42 * B.arms + .32 * m - .3 * B.slim, lenK = .14 * B.armLen
   for (const [s, e, w] of [[11, 13, 15], [12, 14, 16]]) {
@@ -118,11 +118,13 @@ function bodyOps(pose, B, P, each, ox, oy, aspect, mask) {
     const A = P(pose[s]), E = P(pose[e]), W = vis(w) ? P(pose[w]) : [E[0] + (E[0] - A[0]) * .9, E[1] + (E[1] - A[1]) * .9]
     const l1 = Math.hypot(E[0] - A[0], E[1] - A[1]), l2 = Math.hypot(W[0] - E[0], W[1] - E[1]), Lt = l1 + l2
     if (!(l1 > 1e-4 && l2 > 1e-4)) continue
+    arms.push([A, E, W])
     const n1 = [-(E[1] - A[1]) / l1, (E[0] - A[0]) / l1], n2 = [-(W[1] - E[1]) / l2, (W[0] - E[0]) / l2]
     const wU = halfWidth([A[0] + (E[0] - A[0]) * .5, A[1] + (E[1] - A[1]) * .5], n1, .3 * sw, .13 * sw)
     const wF = halfWidth([E[0] + (W[0] - E[0]) * .45, E[1] + (W[1] - E[1]) * .45], n2, .25 * sw, .1 * sw)
     const R = Math.max(wU, wF) * 3
-    each(Math.min(A[0], E[0], W[0]) - R, Math.min(A[1], E[1], W[1]) - R - lenK * Lt * 1.5, Math.max(A[0], E[0], W[0]) + R, Math.max(A[1], E[1], W[1]) + R, (px, py, i) => {
+    arms[arms.length - 1].push(wU, wF)
+    if (armK || lenK) each(Math.min(A[0], E[0], W[0]) - R, Math.min(A[1], E[1], W[1]) - R - lenK * Lt * 1.5, Math.max(A[0], E[0], W[0]) + R, Math.max(A[1], E[1], W[1]) + R, (px, py, i) => {
       // nearest point on the arm polyline, and how far along the arm it is (0 shoulder .. 1 wrist)
       let best = null
       for (const [a, b, u0, ul] of [[A, E, 0, l1], [E, W, l1, l2]]) {
@@ -148,8 +150,17 @@ function bodyOps(pose, B, P, each, ox, oy, aspect, mask) {
       }
     })
   }
-  // ---- shoulders: push each shoulder outward along the shoulder line ----
-  const shK = .55 * B.shoulders + .18 * m
+  // 0..1: how close a point is to an arm (1 on the arm) - lets the waist / hips tools skip arms and hands resting at the side
+  const armNear = (px, py) => {
+    let v = 0
+    for (const [A, E, W, wU, wF] of arms) for (const [a, b, hw] of [[A, E, wU], [E, W, wF]]) {
+      const abx = b[0] - a[0], aby = b[1] - a[1], L2 = abx * abx + aby * aby || 1e-9, t = Math.min(1.15, Math.max(0, ((px - a[0]) * abx + (py - a[1]) * aby) / L2))
+      const d = Math.hypot(px - a[0] - abx * t, py - a[1] - aby * t); v = Math.max(v, g3(Math.max(0, d - hw * .9) / (hw * 1.1)))
+    }
+    return v
+  }
+  // ---- shoulders: push each shoulder outward along the shoulder line (V-taper adds to it) ----
+  const shK = .55 * B.shoulders + .18 * m + .32 * B.taper
   if (shK) for (const [s, o] of [[sL, sR], [sR, sL]]) {
     const dx = (s[0] - o[0]) / sw, dy = (s[1] - o[1]) / sw, R = .62 * sw
     each(s[0] - R, s[1] - R, s[0] + R, s[1] + R, (px, py, i) => { const w = g3(Math.hypot(px - s[0], py - s[1]) / R); ox[i] += dx * shK * .25 * sw * w; oy[i] += dy * shK * .25 * sw * w })
@@ -168,10 +179,10 @@ function bodyOps(pose, B, P, each, ox, oy, aspect, mask) {
     each(cx - W * 2.6, cy - hh * 1.2, cx + W * 2.6, cy + hh * 1.2, (px, py, i) => {
       const wy = g3(Math.abs(py - cy) / hh), dxp = px - cx, ax = Math.abs(dxp)
       const wx = ax <= W ? 1 : g3((ax - W) / (W * 1.6))
-      ox[i] -= dxp * k * wy * wx * (ax <= W ? 1 : W / ax)   // + = toward the centre (slimmer); outside the body it fades smoothly
+      ox[i] -= dxp * k * wy * wx * (ax <= W ? 1 : W / ax) * (1 - armNear(px, py)) // + = toward the centre (slimmer); arms beside the waist stay put
     })
   }
-  band(sMid[1] + (hMid[1] - sMid[1]) * .78, .2 * B.waist + .07 * m + .12 * B.slim, .24 * torso, .38 * sw)
+  band(sMid[1] + (hMid[1] - sMid[1]) * .78, .2 * B.waist + .07 * m + .12 * B.slim + .16 * B.taper, .24 * torso, .38 * sw)
   band(hMid[1] - .06 * torso, .16 * B.hips + .1 * B.slim, .22 * torso, .5 * sw)
   // ---- thighs (Slim) ----
   if (B.slim) for (const [h, k] of [[23, 25], [24, 26]]) if (vis(h, k)) {
@@ -190,6 +201,21 @@ function bodyOps(pose, B, P, each, ox, oy, aspect, mask) {
       oy[i] -= (d - d / (1 + k * s)) * wx
     })
   }
+  // ---- height & torso length: stretch a vertical span, content above it slides up rigidly (head and feet keep their size) ----
+  const vstretch = (yLo, yHi, k, soft) => {
+    if (!k || !(yHi > yLo)) return
+    const Wb = 1.15 * sw, cx = (sMid[0] + hMid[0]) / 2, top = yHi + soft
+    // offset(y) = k * integral of a smooth density that is 1 inside [yLo, yHi] and fades over `soft`
+    const dens = y => ramp(yLo - soft, yLo, y) * (1 - ramp(yHi, top, y)), N = 160, span = top - (yLo - soft), cum = new Float32Array(N + 1)
+    for (let j = 1; j <= N; j++) { const y = yLo - soft + span * (j - .5) / N; cum[j] = cum[j - 1] + dens(y) * span / N }
+    const off = y => { if (y <= yLo - soft) return 0; if (y >= top) return k * cum[N]; const f = (y - yLo + soft) / span * N, j = Math.floor(f); return k * (cum[j] + (cum[Math.min(N, j + 1)] - cum[j]) * (f - j)) }
+    each(cx - Wb * 3, yLo - soft, cx + Wb * 3, 1.2, (px, py, i) => { const wx = g3(Math.max(0, Math.abs(px - cx) - Wb) / (Wb * 1.6)); oy[i] += off(py) * wx })
+  }
+  if (B.height) {
+    const ank = [27, 28].filter(i => vis(i)).map(i => P(pose[i])[1]), feet = ank.length ? Math.min(...ank) : Math.max(0, hMid[1] - 1.9 * torso)
+    vstretch(feet + .05 * torso, sMid[1] + .12 * sw, .07 * B.height, .25 * torso)
+  }
+  if (B.torso && hipsOK) vstretch(hMid[1], sMid[1] - .05 * torso, .12 * B.torso, .22 * torso)
   // ---- head size ----
   if (B.head && vis(0)) {
     const nose = P(pose[0]), c = [nose[0], nose[1] + .05 * sw]

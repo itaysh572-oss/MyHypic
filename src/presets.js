@@ -1,5 +1,5 @@
-export const COLOR_DEFAULT = { exposure:0, contrast:0, highlights:0, shadows:0, warmth:0, tint:0, vibrance:0, saturation:0, fade:0, sharpen:0, vignette:0, grain:0 }
-export const PORTRAIT_DEFAULT = { smooth:0, smoothBody:0, teeth:0, eyesBright:0, hairRemove:0, bgBlur:0, bgBW:0, bgDim:0 }
+export const COLOR_DEFAULT = { exposure:0, contrast:0, highlights:0, shadows:0, whites:0, blacks:0, dehaze:0, warmth:0, tint:0, vibrance:0, saturation:0, fade:0, sharpen:0, vignette:0, grain:0 }
+export const PORTRAIT_DEFAULT = { smooth:0, smoothBody:0, shine:0, underEye:0, teeth:0, eyesBright:0, hairRemove:0, bgBlur:0, bgBW:0, bgDim:0, vasc:0, veinTone:.4, definition:0, texProt:.6, relight:0, rim:0 }
 export const SHAPE_DEFAULT = { slim:0, eyes:0, nose:0, lips:0, smile:0 }
 export const PRESETS = {
   'Clean Film':   { exposure:.05, contrast:.1, highlights:-.2, shadows:.15, warmth:.08, vibrance:.1, grain:.25 },
